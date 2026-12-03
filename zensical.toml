@@ -11,6 +11,7 @@ site_name = "Documentation"
 # edit_uri = "edit/main/docs/"
 
 nav = [
+  { "Overview" = "index.md" },
   { "Structure" = "structure.md" },
 ]
 
