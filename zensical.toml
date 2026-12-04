@@ -13,6 +13,8 @@ site_name = "Documentation"
 nav = [
   { "Overview" = "index.md" },
   { "Structure" = "structure.md" },
+  { "Build" = "build.md" },
+
 ]
 
 # extra_css = ["stylesheets/extra.css"]

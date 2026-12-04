@@ -76,7 +76,7 @@ Placing the configuration in `/etc/sddm.conf.d/99-autologin.conf` ensures it ove
 KDE Plasma's default `kde_settings.conf`, provided no conflicting `[Autologin]` block exists in `/etc/sddm.conf`.  
 Although if didn't work and you have KDE installed as a DE apart from our kiosk's DE
 you could go to the `System Settings` and find `Login Screen` , click on `behaviour` or `configure Auto Login`
-and from there setup your Autologin
+and from there setup your Autologin.
 
 * **Session Resolution:** Setting `Session=gnome-kiosk-script-wayland` instructs
 SDDM to look up `/usr/share/wayland-sessions/gnome-kiosk-script-wayland.desktop`.
@@ -171,7 +171,7 @@ every 10 seconds:
 
 ## Security & Administrative Model
 
-* **Least Privilege:** The `kiosk` account (UID `1002`) has no `sudo` privileges
+* **Least Privilege:** The `kiosk` account has no `sudo` privileges
 and cannot modify `/etc/chromium/policies/managed/`, `/etc/sddm.conf.d/`, or system binaries.
 
 * **SELinux Integrity:** Files under `/home/kiosk` maintain standard SELinux contexts
