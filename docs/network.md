@@ -97,11 +97,11 @@ Tactical RMM runs comfortably on a dedicated Linux virtual machine
 
 * **DNS Records:** Create three `A` records pointing to that server IP on the internal DNS server
 (or public DNS if managing kiosks across remote branches):
-  * `rmm.yourdomain.com` $\rightarrow$ `10.20.0.10`
+  * `rmm.yourdomain.com` -> `10.20.0.10`
 
-  * `api.yourdomain.com` $\rightarrow$ `10.20.0.10`
+  * `api.yourdomain.com` -> `10.20.0.10`
 
-  * `mesh.yourdomain.com` $\rightarrow$ `10.20.0.10`
+  * `mesh.yourdomain.com` -> `10.20.0.10`
 
 ### Install Tactical RMM
 
