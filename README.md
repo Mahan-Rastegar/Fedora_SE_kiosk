@@ -19,8 +19,7 @@ recreated on exit, crash, or after 5 minutes of inactivity.
 ## Key Features
 
 - **Instant Boot & Autologin:** GRUB2 (`GRUB_TIMEOUT=0`) boots straight into SDDM,
-automatically launching the unprivileged `kiosk` user (`UID 1002`) into
-`gnome-kiosk-script-wayland`.
+automatically launching the unprivileged `kiosk` user into `gnome-kiosk-script-wayland`.
 
 - **Policy-Locked Chromium:** System-wide JSON policies
 (`/etc/chromium/policies/managed/`) enforce the homepage and new-tab URL,
