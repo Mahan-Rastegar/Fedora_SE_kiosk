@@ -1,235 +1,275 @@
 # Fedore Kiosk Mode Based On SELinux: Fleet Networking & Remote Management Report
 
+Building one hardened Fedora kiosk is a solid engineering milestone.
+Managing ten, fifty, or two hundred of them across a building keeping Fedora patched,
+updating Chromium URLs, auditing SELinux, and rebooting frozen displays without walking
+to every machine requires a clean, repeatable fleet management architecture.
+
+Rather than installing heavy third-party RMM (initially I had tactical RMM in my mind ; after
+more research I've realized the agents are not open-source and it's just the panel; that's
+when I switched to the industry standard Ansible) agents that can break after Fedora kernel updates
+or require paid Linux licensing, I use the **enterprise Linux standard**:
+**Ansible** for agentless automation, paired with **Semaphore UI** as a lightweight, 100% free,
+open-source graphical web panel in your IT room.
+
 ---
 
 ## Network Topology & Segmentation
 
-In a well-designed kiosk network, public-facing devices should never sit on the same flat subnet
-as your IT workstations or internal servers. Instead, we separate them into isolated VLANs
-and use a **pull-based (outbound-only)** management model.
+Public-facing kiosks should never share a flat network with IT workstations or internal servers.
+I isolate the kiosks onto their own VLAN and enforce strict firewall boundaries.
 
-With **Tactical RMM**, your Fedora kiosks **do not need SSH or any inbound ports open**.
-Each kiosk initiates an encrypted outbound HTTPS (`TCP 443`) connection back to the Tactical RMM server
-in the IT room. Even if someone unplugs a kiosk and plugs their own laptop into that wall jack,
-they cannot reach the IT room's management network.
+Unlike pull-based RMM agents, **Ansible is agentless and push-based over SSH (`TCP 22`)**.
+The management server in the IT room initiates encrypted SSH connections *out* to the kiosks.
+The kiosks themselves cannot initiate connections back into the IT room or talk to each other.
 
 ### Fleet Network Architecture Graph
 
 ```mermaid
 flowchart TB
-    subgraph PUBLIC["Public / Floor Network (VLAN 30 - Kiosks)"]
-        K1["Fedora Kiosk #1<br/>tacticalagent + meshagent"]
-        K2["Fedora Kiosk #2<br/>tacticalagent + meshagent"]
-        K3["Fedora Kiosk #N<br/>tacticalagent + meshagent"]
+    subgraph ITROOM["IT Admin Workstations (VLAN 10)"]
+        ADMIN["IT Technician Browser<br/>Semaphore UI Web Panel + 2FA"]
+    end
+
+    subgraph MGMT["IT Room / Management Server VLAN (VLAN 20)"]
+        SEM["Ansible + Semaphore UI Server<br/>Web UI (HTTPS 443)<br/>Ansible Engine (SSH Client)"]
     end
 
     subgraph FW["Core Firewall / Router"]
-        RULES["Firewall Policy:<br/>Allow VLAN 30 -> RMM Server TCP 443 ONLY<br/>Block VLAN 30 -> VLAN 10 (IT Admin)<br/>Block Kiosk-to-Kiosk Traffic"]
+        RULES["Firewall Policy:<br/>Allow VLAN 20 -> VLAN 30 TCP 22 (SSH) ONLY<br/>Block VLAN 30 -> VLAN 10 & VLAN 20<br/>Block Kiosk-to-Kiosk Traffic (Client Isolation)"]
     end
 
-    subgraph MGMT["IT Room / Server VLAN (VLAN 20)"]
-        TRMM["Tactical RMM Server<br/>Nginx Reverse Proxy (HTTPS 443)<br/>rmm. / api. / mesh."]
+    subgraph PUBLIC["Public / Floor Network (VLAN 30 - Kiosks)"]
+        K1["Fedora Kiosk #1<br/>sshd (key-only) + xguest_u"]
+        K2["Fedora Kiosk #2<br/>sshd (key-only) + xguest_u"]
+        K3["Fedora Kiosk #N<br/>sshd (key-only) + xguest_u"]
     end
 
-    subgraph ITROOM["IT Admin Workstations (VLAN 10)"]
-        ADMIN["IT Technician Browser<br/>Web Dashboard + 2FA"]
-    end
-
-    K1 -->|"Outbound HTTPS (443)"| FW
-    K2 -->|"Outbound HTTPS (443)"| FW
-    K3 -->|"Outbound HTTPS (443)"| FW
-    FW -->|"Allowed 443 Only"| TRMM
-    ADMIN -->|"HTTPS (443) Web Console"| TRMM
+    ADMIN -->|"HTTPS (443) Web Dashboard"| SEM
+    SEM -->|"SSH (TCP 22) Push Playbooks"| FW
+    FW -->|"Allowed from Management IP Only"| K1
+    FW -->|"Allowed from Management IP Only"| K2
+    FW -->|"Allowed from Management IP Only"| K3
 ```
 
 ---
 
-## How Tactical RMM Works Underneath
+## How Ansible + Semaphore UI Works
 
-**Tactical RMM** is an open-source remote monitoring and management platform built
-with **Django**, **Vue.js**, and **Golang**, tightly integrated with **MeshCentral**
-for live remote desktop and terminal access.
+This stack splits responsibilities cleanly into 2 open-source tools:
 
-Rather than exposing a dozen messy ports, Tactical RMM routes everything cleanly through
-**Nginx** on standard HTTPS port `443` using **three subdomains**:
+1. **Ansible (The Engine):** Runs on the IT room server and connects to every Fedora kiosk over
+standard OpenSSH using an SSH key pair. You write human-readable YAML files called **playbooks**
+(for example, "update Chromium homepage" or "run `dnf upgrade`"). Because Ansible is **idempotent**,
+running the same playbook twice safely leaves every kiosk in the exact desired state without
+duplicating configs.
 
-1. **`rmm.yourdomain.local`** — Serves the Vue.js graphical web console that 
-IT technicians open in their browser.
+2. **Semaphore UI (The Graphical Panel):** Sits on top of Ansible as a fast, modern web dashboard.
+Instead of typing terminal commands, IT technicians log into Semaphore UI in their browser to:
+    - Run one-click playbooks against one kiosk or the entire fleet.
+    - Schedule automatic overnight patching and reboots.
+    - Store SSH keys and `sudo` secrets safely in an encrypted vault.
+    - View live console output and full audit logs of who changed what and when.
 
-2. **`api.yourdomain.local`** — Handles the Django REST API, WebSockets (Daphne),
-and the **NATS** messaging bus that pushes live commands and scripts to the Fedora kiosks.
-
-3. **`mesh.yourdomain.local`** — Runs **MeshCentral**, which powers the browser-based remote terminal,
-file browser, and "Take Control" remote desktop.
-
-### Tactical RMM Internal Data Flow Graph
+### Internal Data Flow Graph
 
 ```mermaid
 flowchart LR
-    ADMIN["IT Room Browser"] -->|"HTTPS 443"| NGINX["Nginx Reverse Proxy"]
-    KIOSK["Fedora Kiosk<br/>(tacticalagent + meshagent)"] -->|"Outbound HTTPS 443<br/>& WebSockets"| NGINX
+    ADMIN["IT Room Browser"] -->|"HTTPS 443"| PROXY["Nginx / Caddy Reverse Proxy"]
+    PROXY --> SEM["Semaphore UI Web Server"]
 
-    subgraph SERVER["Tactical RMM Server Stack"]
-        NGINX -->|"rmm.*"| VUE["Vue.js Web UI"]
-        NGINX -->|"api.*"| DJANGO["Django API + Daphne"]
-        NGINX -->|"api.* (NATS)"| NATS["NATS Message Bus"]
-        NGINX -->|"mesh.*"| MESH["MeshCentral Server"]
-        DJANGO <--> PG[("PostgreSQL DB")]
-        DJANGO <--> REDIS[("Redis + Celery<br/>Task Scheduler")]
-        NATS <--> DJANGO
+    subgraph SERVER["IT Management Server (VLAN 20)"]
+        SEM <--> DB[("PostgreSQL / BoltDB<br/>Logs, Schedules & Encrypted Keys")]
+        SEM -->|"Pulls Playbooks"| GIT["Git Repository<br/>(Playbooks & Inventories)"]
+        SEM -->|"Executes"| ANS["Ansible CLI Engine"]
     end
-```
 
-> **Official Deep Dive:** Read the full architectural breakdown in the official Tactical RMM documentation: [How It All Works](https://docs.tacticalrmm.com/howitallworks/).
+    ANS -->|"Encrypted SSH (TCP 22)<br/>Key-Based Auth"| KIOSK["Fedora Kiosk Fleet<br/>(ansible-mgmt user -> sudo)"]
+```
 
 ---
 
-## Step-by-Step Deployment Guide
+## Step-by-Step Deployment
 
-### Prepare the IT Room Server & DNS
+### Prepare the IT Room Management Server & DNS
 
-Tactical RMM runs comfortably on a dedicated Linux virtual machine
-(Debian or Ubuntu Server LTS) inside the IT room.
+Semaphore UI and Ansible are remarkably lightweight compared to traditional RMM servers.
 
-* **Recommended Hardware on the Docs:** 4 vCPUs, 8 GB RAM, 40+ GB SSD storage (scales easily to hundreds of kiosks).
+- **Recommended Hardware:** 2 vCPUs, 2-4 GB RAM, 20+ GB SSD storage (easily manages hundreds of Fedora kiosks
+and it can be scaled easily).
 
-* **Static IP:** Assign a fixed IP address on the Server VLAN (for example, `10.20.0.10`).
+- **Static IP:** Assign a fixed IP on your Management VLAN (for example, `10.20.0.10`).
 
-* **DNS Records:** Create three `A` records pointing to that server IP on the internal DNS server
-(or public DNS if managing kiosks across remote branches):
-  * `rmm.yourdomain.com` -> `10.20.0.10`
+- **Internal DNS Record:** Create a clean internal record pointing to the server:
+    - `ansible.yourdomain.local` -> `10.20.0.10`
 
-  * `api.yourdomain.com` -> `10.20.0.10`
+### Install Ansible & Semaphore UI
 
-  * `mesh.yourdomain.com` -> `10.20.0.10`
+Deploy Semaphore UI via Docker Compose or as a native Linux package on Fedora/Ubuntu/Debian.
 
-### Install Tactical RMM
+1. Follow the official installation guide:
+    - **Semaphore UI Installation Docs:** <https://docs.semaphoreui.com/administration-guide/installation/>
+    - **Ansible Installation Docs:** <https://docs.ansible.com/ansible/latest/installation_guide/index.html>
 
-Tactical RMM provides an automated installation script that sets up Nginx,
-PostgreSQL, Redis, NATS, Django, Vue, and MeshCentral together with TLS certificates.
+2. Place Semaphore UI behind a reverse proxy (Nginx or Caddy)
+with HTTPS enabled so logins and credentials stay encrypted.
 
-Follow the official server installation guide here:
-* **Official Server Install Docs:** [https://docs.tacticalrmm.com/install_server/](https://docs.tacticalrmm.com/install_server/)
-
-Once the installer finishes, open `https://rmm.yourdomain.com` from your IT room workstation,
-log in with the administrator account, and immediately enable **Two-Factor Authentication (2FA)**.
+3. Log in at `https://ansible.yourdomain.local`, create individual technician accounts,
+and enable **Two-Factor Authentication (2FA)**.
 
 ### Configure Firewall Rules (Port Matrix)
 
-Because all agent traffic is outbound-initiated over HTTPS, the firewall rules stay remarkably clean and easy to audit:
+Because Ansible pushes changes from one known server IP,
+the firewall rules are tight and easy to audit:
 
 | Source | Destination | Port / Protocol | Purpose |
 | :--- | :--- | :--- | :--- |
-| **Kiosk VLAN (VLAN 30)** | Tactical RMM Server | `TCP 443` | Agent check-ins, NATS commands, MeshCentral relay |
-| **Kiosk VLAN (VLAN 30)** | Internal DNS / NTP | `UDP 53`, `UDP 123` | Domain resolution and accurate clock sync (required for TLS) |
-| **Kiosk VLAN (VLAN 30)** | IT Admin VLAN (VLAN 10) | **DENY ALL** | Prevents public kiosks from reaching IT workstations |
-| **IT Admin VLAN (VLAN 10)** | Tactical RMM Server | `TCP 443` | Graphical web dashboard access for technicians |
-| **Tactical RMM Server** | Kiosk VLAN (VLAN 30) | **None Needed** | Kiosks maintain persistent outbound connections |
+| **IT Admin VLAN (VLAN 10)** | Management Server (`10.20.0.10`) | `TCP 443` | Access Semaphore UI web dashboard |
+| **Management Server (`10.20.0.10`)** | Kiosk VLAN (VLAN 30) | `TCP 22` | Ansible SSH management & playbook execution |
+| **Kiosk VLAN (VLAN 30)** | Internal DNS / NTP | `UDP 53`, `UDP 123` | Domain resolution and clock sync |
+| **Kiosk VLAN (VLAN 30)** | Web Portal / Internet | `TCP 443` | Kiosk browser web traffic only |
+| **Kiosk VLAN (VLAN 30)** | VLAN 10 & VLAN 20 | **DENY ALL** | Prevents kiosks from reaching IT room or management server |
 
-### Enroll Fedora Kiosks
+### Prepare Fedora Kiosks for Ansible
 
-Tactical RMM supports any `systemd`-based Linux distribution, including Fedora.
-Each enrolled kiosk runs two lightweight background services: `tacticalagent.service`
-(for monitoring, scripts, and inventory) and `meshagent.service` (for remote terminal, files, and screen access).
+Keep the `kiosk` account strictly locked down and confined to `xguest_u`.
+Create a **separate, dedicated management account** (for example, `ansible-mgmt`)
+on each Fedora kiosk exclusively for Ansible:
 
-1. In the Tactical RMM web dashboard, create a **Client** (e.g., `Main Campus`) and a **Site** (e.g., `A001 Kiosks`).
-
-2. Navigate to **Agents $\rightarrow$ Install Agent**, select Client, Site, **Workstation**, and **Linux** (`amd64`).
-
-3. Download the generated `.sh` installer script (or use the 
-community [LinuxRMM-Script](https://github.com/Brandon-Roff/LinuxRMM-Script)
-if compiling from source without a code-signing sponsorship).
-
-4. Copy the script to your pilot Fedora kiosk (via TTY3 or your provisioning workflow) and run it as root:
+1. **Create the management user and grant passwordless `sudo`:**
 
    ```bash
-   chmod +x rmm-kiosk-install.sh
-   sudo ./rmm-kiosk-install.sh
-
+   sudo useradd -m -s /bin/bash ansible-mgmt
+   sudo passwd -l ansible-mgmt
+   echo "ansible-mgmt ALL=(ALL) NOPASSWD: ALL" | sudo tee /etc/sudoers.d/ansible-mgmt
+   sudo chmod 440 /etc/sudoers.d/ansible-mgmt
    ```
-5. Verify both services are running cleanly:
+
+2. **Install the Semaphore UI SSH public key:**
 
    ```bash
-   sudo systemctl status tacticalagent meshagent
+   sudo mkdir -p /home/ansible-mgmt/.ssh
+   sudo tee /home/ansible-mgmt/.ssh/authorized_keys > /dev/null << 'EOF'
+   ssh-ed25519 AAAA...your-semaphore-public-key... semaphore-it-room
+   EOF
+   sudo chmod 700 /home/ansible-mgmt/.ssh
+   sudo chmod 600 /home/ansible-mgmt/.ssh/authorized_keys
+   sudo chown -R ansible-mgmt:ansible-mgmt /home/ansible-mgmt/.ssh
+   sudo restorecon -Rv /home/ansible-mgmt/.ssh
    ```
 
-Within 60 seconds, the Fedora kiosk will appear online in the Tactical RMM dashboard.
+3. **Harden OpenSSH on each kiosk (`/etc/ssh/sshd_config.d/99-kiosk-hardening.conf`):**
 
-> **Official Agent Docs:** [https://docs.tacticalrmm.com/install_agent/](https://docs.tacticalrmm.com/install_agent/)
+   ```ini
+   PasswordAuthentication no
+   PermitRootLogin no
+   AllowUsers ansible-mgmt
+   ```
+
+   Enable and restart SSH, and restrict firewalld on the kiosk
+   so **only** your management server IP can reach port 22:
+
+   ```bash
+   sudo systemctl enable --now sshd
+   sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.20.0.10/32" service name="ssh" accept'
+   sudo firewall-cmd --permanent --remove-service=ssh
+   sudo firewall-cmd --reload
+   ```
+
+### Connect Inventory & Playbooks in Semaphore UI
+
+1. **Key Store:** Add your `ansible-mgmt` SSH private key to Semaphore UI's encrypted Key Store.
+
+2. **Repository:** Point Semaphore UI to the Git repository (GitHub, GitLab, or a local Gitea instance)
+   containing kiosk playbooks.
+
+3. **Inventory:** Define your kiosk fleet (grouped by location, such as `[lobby_kiosks]` and `[library_kiosks]`):
+
+   ```ini
+   [lobby_kiosks]
+   kiosk-01 ansible_host=10.30.0.11
+   kiosk-02 ansible_host=10.30.0.12
+
+   [lobby_kiosks:vars]
+   ansible_user=ansible-mgmt
+   ```
+
+4. **Task Templates:** Create one-click templates in Semaphore UI for
+   common playbooks (Patching, URL Update, Health Check, Reboot).
 
 ---
 
-## Managing the Kiosk Fleet from the IT Room
+## Managing Your Kiosk Fleet from the IT Room
 
-Once the Fedora kiosks are enrolled, you can manage the entire fleet
-from a single browser tab without ever leaving the IT room.
+Once connected, your IT team manages the entire fleet from a single browser tab.
 
 ### Remote Administration Workflow
 
 ```mermaid
 sequenceDiagram
-    participant IT as IT Technician (Web UI)
-    participant RMM as Tactical RMM (API + NATS)
-    participant K as Fedora Kiosk (tacticalagent)
+    participant IT as IT Technician (Browser)
+    participant SEM as Semaphore UI + Ansible
+    participant K as Fedora Kiosk Fleet (sshd)
 
-    IT->>RMM: Click "Run Script" (e.g., Update Homepage URL)
-    RMM->>K: Push signed Bash script over NATS (HTTPS 443)
-    K->>K: Execute script as root & reload Chromium
-    K-->>RMM: Return stdout, stderr, and exit code
-    RMM-->>IT: Display live output & green status badge
+    IT->>SEM: Click "Run" on "Update Kiosk Homepage" Template
+    SEM->>K: Connect over SSH (TCP 22) as ansible-mgmt
+    K->>K: Update /etc/chromium/policies/managed/kiosk-policy.json
+    K->>K: Send SIGTERM to Chromium (watchdog relaunches fresh)
+    K-->>SEM: Return OK/Changed status per kiosk
+    SEM-->>IT: Display live output, green summary & audit log
 ```
 
-### Everyday Tasks You Can Automate
+### Everyday Tasks that Can be Automated
 
-* **Fleet-Wide OS Updates:** Create a recurring **Automated Task** that runs `dnf upgrade -y`
-at 3:00 AM every Sunday, followed by a clean reboot if a new kernel was installed.
+- **Scheduled Overnight Patching:** Create a Semaphore UI schedule that runs
+a `dnf upgrade -y` playbook every Sunday at 3:00 AM and automatically reboots
+kiosks if a kernel update was installed.
 
-* **Instant URL or Policy Changes:** Need to change the kiosk homepage across 40 machines?
-Push a 5-line Bash script via Tactical RMM to update `/etc/chromium/policies/managed/kiosk-policy.json`
-and run `pkill -TERM chromium-browser`. Every kiosk refreshes to the new URL in seconds.
+- **Instant Homepage or Policy Updates:** Edit the URL variable in Semaphore UI
+and click **Run**. Ansible updates `/etc/chromium/policies/managed/kiosk-policy.json`
+across every kiosk and restarts Chromium cleanly in seconds.
 
-* **Health Checks & Alerts:** Set up automated checks for disk usage, CPU temperature,
-or `sddm.service` status. If a kiosk goes offline for more than 5 minutes, Tactical RMM
-can automatically send an email, Slack, or Discord alert to the IT room.
+- **Zero-Drift Configuration:** If a kiosk is ever re-imaged or replaced, run the
+baseline kiosk playbook against the new IP and it will automatically apply SDDM,
+Chromium policies, the watchdog script, and SELinux `xguest_u` confinement
+identically to the rest of the fleet.
 
-* **Live Remote Terminal & File Browser:** Right-click any kiosk $\rightarrow$ **Remote Terminal**
-to drop straight into a root shell, inspect `journalctl -u sddm -b`, or check SELinux denials
-(`ausearch -m avc -ts recent`) without walking to the device.
+- **Fleet-Wide SELinux & Health Audits:** Run an ad-hoc playbook to collect `getenforce`,
+disk usage, uptime, and recent `ausearch -m avc` denials across all machines in one report.
 
-* **Remote Screen Control (Wayland Note):** MeshCentral's "Take Control" feature works natively over X11,
-while pure Wayland compositors like `gnome-kiosk` restrict background screen capture by design for security.
-For Fedora `gnome-kiosk` machines, **Remote Terminal**, **File Browser**, and **Script Execution** work 100% natively out of the box.
+### Optional Graphical Troubleshooting Layer
+
+Ansible + Semaphore UI handles 95% of day-to-day fleet management.
+If IT room also wants live per-device graphical inspection:
+
+- **Cockpit (Built into Fedora):** Enable `cockpit.socket` restricted to your Management
+VLAN (`TCP 9090`). It uses zero idle RAM and provides a native Red Hat web interface
+for systemd logs, SELinux troubleshooting, and a browser terminal.
+
+- **MeshCentral (100% Free Open-Source):** If you need live remote screen viewing
+or file transfers across a mixed fleet, self-host **MeshCentral** alongside
+Semaphore UI strictly for remote desktop access.
 
 ---
 
-## Security & SELinux Considerations
+## Security & SELinux Compatibility
 
-Because an RMM platform has root-level access to every enrolled device, securing the RMM server itself is critical:
+- **Clean Separation of Privileges:** The `kiosk` user remains permanently mapped
+to SELinux `xguest_u` with no `sudo`, no SSH access, and no USB mounting. Meanwhile,
+`ansible-mgmt` logs in exclusively via SSH key from `10.20.0.10` to perform administrative tasks.
 
-1. **Enforce 2FA & Separate Accounts:** Do not share a single admin login.
-Create individual accounts for each IT technician with role-based permissions.
+- **No Persistent Agent Attack Surface:** Because Ansible is agentless, there is no
+third-party daemon running as `root` on your kiosks 24/7.
 
-2. **Restrict Dashboard Access:** Configure Nginx or the firewall so `rmm.yourdomain.com` (the admin UI) is
-only reachable from the IT Admin VLAN or VPN, while `api.` and `mesh.` remain reachable by the Kiosk VLAN.
-
-3. **SELinux Compatibility:** Because `tacticalagent` and `meshagent` run as `systemd` system services under
-`root`, they operate outside the confined `user_u` SELinux user domain assigned to the `kiosk` account.
-The kiosk user remains strictly locked down while IT retains full remote management capabilities.
+- **Full Audit Trail:** Every playbook run in Semaphore UI is logged with the technician's username,
+timestamp, Git commit hash, and exact terminal output.
 
 ---
 
 ## Official Documentation & Useful Links
 
-* **Tactical RMM Main Documentation:** [https://docs.tacticalrmm.com/](https://docs.tacticalrmm.com/)
-
-* **How It All Works (Architecture):** [https://docs.tacticalrmm.com/howitallworks/](https://docs.tacticalrmm.com/howitallworks/)
-
-* **Server Installation Guide:** [https://docs.tacticalrmm.com/install_server/](https://docs.tacticalrmm.com/install_server/)
-
-* **Agent Installation Guide (Linux/Windows/macOS):** [https://docs.tacticalrmm.com/install_agent/](https://docs.tacticalrmm.com/install_agent/)
-
-* **Official GitHub Repository:** [https://github.com/amidaware/tacticalrmm](https://github.com/amidaware/tacticalrmm)
-
-* **Community Scripts Library:** [https://github.com/amidaware/community-scripts](https://github.com/amidaware/community-scripts)
-
-* **Tactical RMM Live Demo:** Accessible directly from the [Official Documentation homepage](https://docs.tacticalrmm.com/) to preview the graphical dashboard before installing.
+- **Semaphore UI Documentation:** <https://docs.semaphoreui.com/>
+- **Semaphore UI GitHub Repository:** <https://github.com/semaphoreui/semaphore>
+- **Ansible Official Documentation:** <https://docs.ansible.com/>
+- **Fedora Cockpit Guide:** <https://docs.fedoraproject.org/en-US/quick-docs/getting-started-with-cockpit/>
+- **MeshCentral (Optional Remote Desktop):** <https://meshcentral.com/>
