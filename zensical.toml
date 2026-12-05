@@ -15,6 +15,7 @@ nav = [
   { "Structure" = "structure.md" },
   { "Build" = "build.md" },
   { "Network" = "network.md" },
+  { "POC" = "poc.md" },
 
 ]
 
