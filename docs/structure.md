@@ -7,20 +7,24 @@
 When the machine powers on, control passes through 4 isolated layers before
 the browser appears on screen:
 
-```text
-[ systemd / Boot ]
-        |
-        v
-[ SDDM Display Manager ] -> Reads /etc/sddm.conf.d/*
-        |
-        v
-[ gnome-kiosk (Wayland) ] -> Launched via gnome-kiosk-script-wayland.desktop
-        |                    Enforces single-window fullscreen; no desktop shell
-        v
-[ gnome-kiosk-script ] -> Spawns D-Bus IdleMonitor watcher in background
-        |                 Wipes /tmp/kiosk-chromium-profile
-        v
-[ Chromium (XWayland) ] -> Enforces /etc/chromium/policies/managed/kiosk-policy.json
+```mermaid
+flowchart TD
+    Boot(["systemd / Boot"])
+    SDDM["SDDM Display Manager"]
+    SDDM_Cfg[("/etc/sddm.conf.d/*")]
+    Kiosk["gnome-kiosk (Wayland)<br/>Single-window fullscreen; no desktop shell"]
+    Script[["gnome-kiosk-script<br/>Wipes /tmp/kiosk-chromium-profile"]]
+    Idle(["D-Bus IdleMonitor Watcher<br/>Runs in background"])
+    Chrome["Chromium (XWayland)"]
+    Policy{{"/etc/chromium/policies/managed/<br/>kiosk-policy.json"}}
+
+    Boot --> SDDM
+    SDDM_Cfg -.->|Reads| SDDM
+    SDDM -->|gnome-kiosk-script-wayland.desktop| Kiosk
+    Kiosk --> Script
+    Script -.->|Spawns| Idle
+    Script --> Chrome
+    Policy -.->|Enforces| Chrome
 ```
 
 The reason why I chose to use **Chromium** over **Firefox** is that somehow Chromium didn't **crash**
