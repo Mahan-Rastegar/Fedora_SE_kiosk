@@ -843,10 +843,10 @@ configure_selinux() {
     setenforce 0
   fi
 
-  semanage user -l | awk 'NR>2 {print $1}' | grep -Fxq "xguest_u" ||
+  semanage user -l | awk 'NR>2 && $1 == "xguest_u" { found=1 } END { exit !found }' ||
     die "SELinux user 'xguest_u' is not available in the active policy."
 
-  if semanage login -l | awk 'NR>2 {print $1}' | grep -Fxq "$KIOSK_USER"; then
+  if semanage login -l | awk -v u="$KIOSK_USER" 'NR>2 && $1 == u { found=1 } END { exit !found }'; then
     semanage login -m -s xguest_u -r s0 "$KIOSK_USER" >>"$LOG_FILE" 2>&1
   else
     semanage login -a -s xguest_u -r s0 "$KIOSK_USER" >>"$LOG_FILE" 2>&1
