@@ -919,3 +919,98 @@ EOF
 
   log_ok "SSH explicitly denied for '${KIOSK_USER}' (${SSH_DENY_DROPIN})."
 }
+
+configure_remote_mgmt() {
+  if [[ -z "$MGMT_PUBKEY" ]]; then
+    log_info "Remote management skipped (no --mgmt-pubkey supplied)."
+    return 0
+  fi
+
+  log_info "Configuring Ansible/Semaphore UI SSH management ('${MGMT_USER}')..."
+
+  if ! id "$MGMT_USER" &>/dev/null; then
+    useradd -m -s /bin/bash "$MGMT_USER"
+  fi
+  passwd -l "$MGMT_USER" >>"$LOG_FILE" 2>&1
+
+  local mgmt_home ssh_dir auth_keys
+  mgmt_home="$(getent passwd "$MGMT_USER" | cut -d: -f6)"
+  ssh_dir="${mgmt_home}/.ssh"
+  auth_keys="${ssh_dir}/authorized_keys"
+
+  install -d -m 0700 -o "$MGMT_USER" -g "$MGMT_USER" "$ssh_dir"
+  write_file_atomic "$auth_keys" 0600 "${MGMT_USER}:${MGMT_USER}" <<<"$MGMT_PUBKEY"
+
+  local sudoers_dest="/etc/sudoers.d/90-${MGMT_USER}"
+  local sudoers_tmp
+  sudoers_tmp="$(mktemp "/etc/sudoers.d/.tmp.XXXXXX")"
+  printf '%s ALL=(ALL) NOPASSWD: ALL\n' "$MGMT_USER" >"$sudoers_tmp"
+  chmod 0440 "$sudoers_tmp"
+  chown root:root "$sudoers_tmp"
+  if ! visudo -cf "$sudoers_tmp" >>"$LOG_FILE" 2>&1; then
+    rm -f "$sudoers_tmp"
+    die "Generated sudoers file failed visudo syntax validation."
+  fi
+  mv -f "$sudoers_tmp" "$sudoers_dest"
+
+  if [[ -f "$LEGACY_SSH_HARDEN_DROPIN" ]]; then
+    rm -f "$LEGACY_SSH_HARDEN_DROPIN"
+    log_info "Removed legacy ${LEGACY_SSH_HARDEN_DROPIN}."
+  fi
+
+  write_file_atomic "$SSH_HARDEN_DROPIN" 0644 root:root <<EOF
+PermitRootLogin no
+PasswordAuthentication no
+PermitEmptyPasswords no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+AllowUsers ${MGMT_USER}
+EOF
+
+  if ! compgen -G '/etc/ssh/ssh_host_*_key' >/dev/null; then
+    ssh-keygen -A >>"$LOG_FILE" 2>&1
+  fi
+  sshd -t >>"$LOG_FILE" 2>&1 || die "sshd_config validation failed."
+
+  if [[ "$CONFIGURE_SELINUX" == "true" && "$SELINUX_NEEDS_REBOOT" != "true" ]]; then
+    restorecon -RF "$ssh_dir" "$sudoers_dest" "$SSH_HARDEN_DROPIN" >>"$LOG_FILE" 2>&1
+  fi
+
+  systemctl enable --now sshd.service >>"$LOG_FILE" 2>&1
+  systemctl reload sshd.service >>"$LOG_FILE" 2>&1
+
+  if [[ -n "$MGMT_CIDR" ]]; then
+    log_info "Restricting SSH in firewalld to ${MGMT_CIDR}..."
+    systemctl enable --now firewalld.service >>"$LOG_FILE" 2>&1
+    local zone family new_rule prev_zone prev_rule
+    zone="$(firewall-cmd --get-default-zone)"
+
+    if [[ "$MGMT_CIDR" == *:* ]]; then
+      family="ipv6"
+    else
+      family="ipv4"
+    fi
+    new_rule="rule family=\"${family}\" source address=\"${MGMT_CIDR}\" service name=\"ssh\" accept"
+
+    if [[ -f "$FW_STATE_FILE" ]]; then
+      prev_zone="$(sed -n '1p' "$FW_STATE_FILE")"
+      prev_rule="$(sed -n '2p' "$FW_STATE_FILE")"
+      if [[ -n "$prev_zone" && -n "$prev_rule" && ("$prev_zone" != "$zone" || "$prev_rule" != "$new_rule") ]]; then
+        firewall-cmd --permanent --zone="$prev_zone" --remove-rich-rule="$prev_rule" >>"$LOG_FILE" 2>&1 || true
+        log_info "Removed stale SSH rich rule from zone '${prev_zone}'."
+      fi
+    fi
+
+    firewall-cmd --permanent --zone="$zone" --remove-service=ssh >>"$LOG_FILE" 2>&1 || true
+    firewall-cmd --permanent --zone="$zone" --add-rich-rule="$new_rule" >>"$LOG_FILE" 2>&1
+    firewall-cmd --reload >>"$LOG_FILE" 2>&1
+
+    write_file_atomic "$FW_STATE_FILE" 0640 root:root <<EOF
+${zone}
+${new_rule}
+EOF
+    log_ok "firewalld locked SSH to ${MGMT_CIDR} (family=${family}, zone=${zone})."
+  fi
+
+  log_ok "Ansible SSH management configured for '${MGMT_USER}'."
+}
