@@ -206,3 +206,17 @@ upsert_fstab_entry() {
 
   write_file_atomic "$fstab_file" 0644 root:root <<<"$updated"
 }
+
+remove_fstab_tmpfs_entry() {
+  local fstab_file="$1"
+  local mountpoint="$2"
+  local updated
+
+  updated="$(awk -v mp="$mountpoint" '
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { print; next }
+    $2 == mp && $3 == "tmpfs" { next }
+    { print }
+  ' "$fstab_file")"
+
+  write_file_atomic "$fstab_file" 0644 root:root <<<"$updated"
+}
