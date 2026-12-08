@@ -561,6 +561,12 @@ configure_kiosk_user() {
   passwd -d "$KIOSK_USER" >>"$LOG_FILE" 2>&1
   gpasswd -d "$KIOSK_USER" wheel &>/dev/null || true
 
+  if command -v authselect &>/dev/null; then
+    authselect enable-feature without-nullok >>"$LOG_FILE" 2>&1
+  else
+    log_warn "authselect not found; ensure PAM disallows nullok on local TTY logins."
+  fi
+
   KIOSK_HOME="$(getent passwd "$KIOSK_USER" | cut -d: -f6)"
   [[ -n "$KIOSK_HOME" && -d "$KIOSK_HOME" ]] || die "Home directory missing for '${KIOSK_USER}'."
   [[ "$KIOSK_HOME" != "/" && "$KIOSK_HOME" != "/home" ]] ||
@@ -1086,6 +1092,11 @@ _check_kiosk_passwordless() {
   [[ "$(passwd -S "$KIOSK_USER" 2>/dev/null | awk '{print $2}')" == "NP" ]]
 }
 
+_check_without_nullok() {
+  authselect current 2>/dev/null |
+    awk '$1 == "-" && $2 == "without-nullok" { found=1 } END { exit !found }'
+}
+
 _check_no_wheel() {
   ! id -nG "$KIOSK_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq "wheel"
 }
@@ -1179,6 +1190,9 @@ verify_setup() {
   check "gnome-kiosk Wayland session present" test -f /usr/share/wayland-sessions/gnome-kiosk-script-wayland.desktop
   check "kiosk user '${KIOSK_USER}' exists" id "$KIOSK_USER"
   check "kiosk user '${KIOSK_USER}' passwordless (NP)" _check_kiosk_passwordless
+  if command -v authselect &>/dev/null; then
+    check "PAM without-nullok enabled (blocks blank-password TTY login)" _check_without_nullok
+  fi
   check "kiosk user '${KIOSK_USER}' not in wheel group" _check_no_wheel
   check "SSH deny drop-in configured (${SSH_DENY_DROPIN})" _check_ssh_deny
   if command -v sshd &>/dev/null && compgen -G '/etc/ssh/ssh_host_*_key' >/dev/null; then
