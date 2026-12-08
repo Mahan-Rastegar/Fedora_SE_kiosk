@@ -502,6 +502,8 @@ preflight() {
   LOG_READY="true"
 
   if [[ -n "$LOCAL_HOMEPAGE_DIR" ]]; then
+    [[ "$LOCAL_HOMEPAGE_DIR" != *$'\n'* && "$LOCAL_HOMEPAGE_DIR" != *$'\r'* ]] ||
+      die "Local homepage directory path must not contain newline or carriage-return characters."
     [[ "$LOCAL_HOMEPAGE_PORT" =~ ^[0-9]+$ ]] ||
       die "Invalid --local-homepage-port '${LOCAL_HOMEPAGE_PORT}' (expected integer 1024-65535)."
     # Strip leading zeroes before arithmetic so values such as 08765 are
@@ -952,7 +954,10 @@ EOF
   if [[ "$SELINUX_NEEDS_REBOOT" == "true" ]]; then
     log_warn "Local homepage unit prepared but not enabled or started. Reboot for SELinux relabel, then re-run setup.sh to label the TCP port and enable the service."
   else
-    systemctl enable --now kiosk-local-homepage.service >>"$LOG_FILE" 2>&1
+    systemctl enable kiosk-local-homepage.service >>"$LOG_FILE" 2>&1
+    # Restart even when the unit was already active so changes to the site,
+    # port, or generated helper take effect immediately.
+    systemctl restart kiosk-local-homepage.service >>"$LOG_FILE" 2>&1
     python3 - "$LOCAL_HOMEPAGE_PORT" <<'PYEOF'
 import sys
 import time
