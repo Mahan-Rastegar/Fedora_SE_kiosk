@@ -1034,3 +1034,161 @@ configure_grub() {
   grub2-mkconfig -o /boot/grub2/grub.cfg >>"$LOG_FILE" 2>&1
   log_ok "GRUB2 updated."
 }
+
+# Verification
+
+_check_sebool() {
+  local name="$1"
+  local expected="$2"
+  getsebool "$name" 2>/dev/null | grep -q "${expected}$"
+}
+
+_check_login_seuser() {
+  local user="$1"
+  local seuser="$2"
+  semanage login -l 2>/dev/null |
+    awk -v u="$user" -v s="$seuser" 'NR>2 && $1==u && $2==s {found=1} END {exit !found}'
+}
+
+_check_kiosk_passwordless() {
+  [[ "$(passwd -S "$KIOSK_USER" 2>/dev/null | awk '{print $2}')" == "NP" ]]
+}
+
+_check_no_wheel() {
+  ! id -nG "$KIOSK_USER" 2>/dev/null | tr ' ' '\n' | grep -Fxq "wheel"
+}
+
+_check_tmpfs_mounted() {
+  [[ "$(findmnt -n -o FSTYPE --target "$KIOSK_HOME" 2>/dev/null)" == "tmpfs" &&
+  "$(findmnt -n -o TARGET --target "$KIOSK_HOME" 2>/dev/null)" == "$KIOSK_HOME" ]]
+}
+
+_check_fstab_tmpfs() {
+  awk -v mp="$KIOSK_HOME" '!/^[[:space:]]*#/ && $2 == mp && $3 == "tmpfs" {found=1} END {exit !found}' /etc/fstab
+}
+
+_check_wrapper_perms() {
+  local link_path="${KIOSK_HOME}/.local/bin/gnome-kiosk-script"
+  [[ -x "$WRAPPER_BIN" &&
+    "$(stat -c '%U' "$WRAPPER_BIN")" == "root" &&
+    -L "$link_path" &&
+    "$(readlink -f "$link_path")" == "$WRAPPER_BIN" ]]
+}
+
+_check_wrapper_label() {
+  ls -Z "$WRAPPER_BIN" 2>/dev/null | grep -q ':bin_t:'
+}
+
+_check_ssh_deny() {
+  grep -Fxq "DenyUsers ${KIOSK_USER}" "$SSH_DENY_DROPIN" &&
+    grep -Fxq "PermitEmptyPasswords no" "$SSH_DENY_DROPIN"
+}
+
+_check_sshd_list_contains() {
+  local directive="$1"
+  local target="$2"
+  sshd -T 2>/dev/null |
+    awk -v dir="$directive" -v u="$target" '
+        $1 == dir {
+          for (i = 2; i <= NF; i++) {
+            if ($i == u) { found = 1 }
+          }
+        }
+        END { exit !found }
+      '
+}
+
+_check_sshd_effective_deny() {
+  _check_sshd_list_contains "denyusers" "$KIOSK_USER" &&
+    sshd -T 2>/dev/null | grep -Fxq "permitemptypasswords no"
+}
+
+_check_sshd_effective_hardening() {
+  local cfg
+  cfg="$(sshd -T 2>/dev/null)" || return 1
+  grep -Fxq "permitrootlogin no" <<<"$cfg" &&
+    grep -Fxq "passwordauthentication no" <<<"$cfg" &&
+    grep -Fxq "permitemptypasswords no" <<<"$cfg" &&
+    grep -Fxq "kbdinteractiveauthentication no" <<<"$cfg" &&
+    _check_sshd_list_contains "allowusers" "$MGMT_USER"
+}
+
+_check_selinux_mode() {
+  local actual expected
+  actual="$(getenforce 2>/dev/null)"
+  if [[ "$SELINUX_MODE" == "permissive" ]]; then
+    expected="Permissive"
+  else
+    expected="Enforcing"
+  fi
+  [[ "$actual" == "$expected" ]]
+}
+
+verify_setup() {
+  log_info "Running verification checks..."
+  local failures=0
+
+  check() {
+    local desc="$1"
+    shift
+    if "$@" &>/dev/null; then
+      log_ok "VERIFY: ${desc}"
+    else
+      log_err "VERIFY FAILED: ${desc}"
+      failures=$((failures + 1))
+    fi
+  }
+
+  check "chromium-browser binary present" command -v chromium-browser
+  check "gnome-kiosk Wayland session present" test -f /usr/share/wayland-sessions/gnome-kiosk-script-wayland.desktop
+  check "kiosk user '${KIOSK_USER}' exists" id "$KIOSK_USER"
+  check "kiosk user '${KIOSK_USER}' passwordless (NP)" _check_kiosk_passwordless
+  check "kiosk user '${KIOSK_USER}' not in wheel group" _check_no_wheel
+  check "SSH deny drop-in configured (${SSH_DENY_DROPIN})" _check_ssh_deny
+  if command -v sshd &>/dev/null && compgen -G '/etc/ssh/ssh_host_*_key' >/dev/null; then
+    check "sshd effective config denies '${KIOSK_USER}' & empty passwords" _check_sshd_effective_deny
+  fi
+
+  if [[ "$CONFIGURE_TMPFS_HOME" == "true" ]]; then
+    check "${KIOSK_HOME} mounted as tmpfs" _check_tmpfs_mounted
+    check "/etc/fstab contains tmpfs entry for ${KIOSK_HOME}" _check_fstab_tmpfs
+  else
+    check "/etc/fstab has no tmpfs entry for ${KIOSK_HOME}" bash -c '! awk -v mp="$1" '\''!/^[[:space:]]*#/ && $2 == mp && $3 == "tmpfs" {found=1} END {exit !found}'\'' /etc/fstab' _ "$KIOSK_HOME"
+  fi
+
+  check "kiosk-home-init script executable" test -x "$HOME_INIT_BIN"
+  check "kiosk-home-init.service enabled" systemctl is-enabled kiosk-home-init.service
+  check "Chromium policy JSON valid" jq empty /etc/chromium/policies/managed/kiosk-policy.json
+  check "gnome-kiosk-script root-owned & symlinked" _check_wrapper_perms
+  check "SDDM autologin configured" grep -q "^Session=gnome-kiosk-script-wayland$" /etc/sddm.conf.d/99-autologin.conf
+  check "SDDM Relogin=${RELOGIN} configured" grep -q "^Relogin=${RELOGIN}$" /etc/sddm.conf.d/99-autologin.conf
+  check "sddm.service enabled" systemctl is-enabled sddm.service
+
+  if [[ "$CONFIGURE_SELINUX" == "true" && "$SELINUX_NEEDS_REBOOT" != "true" ]]; then
+    check "SELinux mode is ${SELINUX_MODE}" _check_selinux_mode
+    check "'${KIOSK_USER}' mapped to xguest_u" _check_login_seuser "$KIOSK_USER" "xguest_u"
+    check "xguest_connect_network=on" _check_sebool "xguest_connect_network" "on"
+    check "xguest_mount_media=off" _check_sebool "xguest_mount_media" "off"
+    if getsebool xguest_exec_content &>/dev/null; then
+      check "xguest_exec_content=off" _check_sebool "xguest_exec_content" "off"
+    fi
+    if getsebool xguest_use_bluetooth &>/dev/null; then
+      check "xguest_use_bluetooth=off" _check_sebool "xguest_use_bluetooth" "off"
+    fi
+    check "gnome-kiosk-script labeled bin_t" _check_wrapper_label
+  fi
+
+  if [[ -n "$MGMT_PUBKEY" ]]; then
+    check "mgmt user '${MGMT_USER}' exists" id "$MGMT_USER"
+    check "sshd config valid" sshd -t
+    check "sshd effective hardening (no root/password, AllowUsers ${MGMT_USER})" _check_sshd_effective_hardening
+    check "sshd.service active" systemctl is-active sshd.service
+  fi
+
+  if [[ "$CONFIGURE_GRUB" == "true" && -f /etc/default/grub ]]; then
+    check "GRUB_TIMEOUT=0" grep -q '^GRUB_TIMEOUT=0$' /etc/default/grub
+  fi
+
+  [[ $failures -eq 0 ]] || die "${failures} verification check(s) failed. Inspect ${LOG_FILE}."
+  log_ok "All checks passed. Reboot to enter kiosk session (full log: ${LOG_FILE})."
+}
