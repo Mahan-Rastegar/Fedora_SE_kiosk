@@ -806,3 +806,89 @@ EOF
   systemctl enable --force sddm.service >>"$LOG_FILE" 2>&1
   log_ok "SDDM autologin configured (Relogin=${RELOGIN})."
 }
+
+configure_selinux() {
+  if [[ "$CONFIGURE_SELINUX" != "true" ]]; then
+    log_warn "SELinux configuration skipped (--skip-selinux)."
+    return 0
+  fi
+
+  log_info "Configuring SELinux confinement (xguest_u, mode=${SELINUX_MODE})..."
+
+  local selinux_cfg="/etc/selinux/config"
+  local mode="Disabled"
+
+  if command -v getenforce &>/dev/null; then
+    mode="$(getenforce)"
+  fi
+
+  if [[ -f "$selinux_cfg" ]]; then
+    backup_once "$selinux_cfg"
+    set_kv_line "$selinux_cfg" "SELINUX" "$SELINUX_MODE"
+    set_kv_line "$selinux_cfg" "SELINUXTYPE" "targeted"
+  else
+    log_warn "${selinux_cfg} not found; unable to persist SELinux mode."
+  fi
+
+  if [[ "$mode" == "Disabled" ]]; then
+    SELINUX_NEEDS_REBOOT="true"
+    touch /.autorelabel
+    log_warn "SELinux is disabled in the running kernel. Scheduled /.autorelabel; reboot and re-run this script to apply xguest_u confinement."
+    return 0
+  fi
+
+  if [[ "$SELINUX_MODE" == "enforcing" && "$mode" != "Enforcing" ]]; then
+    setenforce 1
+  elif [[ "$SELINUX_MODE" == "permissive" && "$mode" != "Permissive" ]]; then
+    setenforce 0
+  fi
+
+  semanage user -l | awk 'NR>2 {print $1}' | grep -Fxq "xguest_u" ||
+    die "SELinux user 'xguest_u' is not available in the active policy."
+
+  if semanage login -l | awk 'NR>2 {print $1}' | grep -Fxq "$KIOSK_USER"; then
+    semanage login -m -s xguest_u -r s0 "$KIOSK_USER" >>"$LOG_FILE" 2>&1
+  else
+    semanage login -a -s xguest_u -r s0 "$KIOSK_USER" >>"$LOG_FILE" 2>&1
+  fi
+
+  local desired_booleans=(
+    "xguest_connect_network=on"
+    "xguest_mount_media=off"
+    "xguest_exec_content=off"
+    "xguest_use_bluetooth=off"
+    "selinuxuser_execheap=off"
+    "selinuxuser_execstack=off"
+    "selinuxuser_execmod=off"
+  )
+  local active_booleans=()
+  local pair bname
+
+  for pair in "${desired_booleans[@]}"; do
+    bname="${pair%%=*}"
+    if getsebool "$bname" &>/dev/null; then
+      active_booleans+=("$pair")
+    else
+      log_warn "SELinux boolean '${bname}' not present in policy; skipping."
+    fi
+  done
+
+  if [[ ${#active_booleans[@]} -gt 0 ]]; then
+    setsebool -P "${active_booleans[@]}" >>"$LOG_FILE" 2>&1
+  fi
+
+  restorecon -RF \
+    "$KIOSK_HOME" \
+    "$WRAPPER_BIN" \
+    "$HOME_INIT_BIN" \
+    "$HOME_INIT_SERVICE" \
+    /etc/fstab \
+    /etc/chromium/policies/managed \
+    /etc/sddm.conf.d >>"$LOG_FILE" 2>&1
+
+  if [[ "$SELINUX_MODE" == "permissive" ]]; then
+    log_warn "SELinux set to PERMISSIVE staging mode with xguest_u confinement. After reboot, audit 'ausearch -m avc -ts recent' and re-run with --selinux-mode enforcing."
+  else
+    log_ok "SELinux enforcing with xguest_u confinement and hardened booleans applied."
+  fi
+}
