@@ -1016,7 +1016,24 @@ deploy_kiosk_wrapper() {
 # Ephemeral Chromium watchdog and GNOME Mutter D-Bus idle-reset wrapper.
 # Resets browser session after ${IDLE_TIMEOUT_SEC}s of inactivity.
 
-trap 'kill 0' EXIT
+IDLE_MONITOR_PID=""
+CHROMIUM_PID=""
+
+cleanup() {
+  if [ -n "\$CHROMIUM_PID" ]; then
+    kill -TERM -- "-\$CHROMIUM_PID" 2>/dev/null || true
+    sleep 1
+    kill -KILL -- "-\$CHROMIUM_PID" 2>/dev/null || true
+  fi
+  if [ -n "\$IDLE_MONITOR_PID" ]; then
+    pkill -TERM -P "\$IDLE_MONITOR_PID" 2>/dev/null || true
+    kill "\$IDLE_MONITOR_PID" 2>/dev/null || true
+    wait "\$IDLE_MONITOR_PID" 2>/dev/null || true
+  fi
+}
+
+trap cleanup EXIT
+trap 'exit 0' HUP INT TERM
 
 IDLE_LIMIT_MS=${idle_ms}
 KIOSK_UID="\$(id -u)"
@@ -1046,17 +1063,22 @@ PROFILE_DIR="\${PROFILE_BASE}/kiosk-chromium-profile"
     fi
   done
 ) &
+IDLE_MONITOR_PID=\$!
 
-# Main watchdog loop: wipe private ephemeral profile before every launch.
+# Main watchdog loop: isolate Chromium in its own process group so cleanup
+# never signals unrelated processes in the kiosk session.
 while true; do
   rm -rf "\$PROFILE_DIR"
-  chromium-browser \\
+  setsid chromium-browser \\
     ${ozone_flag}${kiosk_flag} \\
     --user-data-dir="\$PROFILE_DIR" \\
     --no-first-run \\
     --no-default-browser-check \\
     --disable-dev-shm-usage \\
-    --disable-pinch
+    --disable-pinch &
+  CHROMIUM_PID=\$!
+  wait "\$CHROMIUM_PID" || true
+  CHROMIUM_PID=""
   sleep 1
 done
 EOF
