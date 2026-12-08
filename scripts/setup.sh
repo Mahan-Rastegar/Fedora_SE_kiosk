@@ -7,6 +7,9 @@ umask 022
 
 KIOSK_USER="kiosk"
 HOMEPAGE_URL=""
+LOCAL_HOMEPAGE_DIR=""
+LOCAL_HOMEPAGE_PORT="8765"
+LOCAL_HOMEPAGE_SERVICE="/etc/systemd/system/kiosk-local-homepage.service"
 IDLE_TIMEOUT_SEC="300"
 RELOGIN="true"
 OZONE_PLATFORM="wayland"
@@ -77,8 +80,10 @@ usage() {
   cat <<'EOF'
 Usage: sudo ./setup.sh --url <URL> [OPTIONS]
 
-Required:
+Homepage Options (provide --url, --local-homepage-dir, or both):
   --url <URL>                     Homepage/New Tab URL (http://, https://, or file://)
+  --local-homepage-dir <dir>      Serve local directory over http://127.0.0.1:<port>/ (avoids file:// CORS)
+  --local-homepage-port <port>    Local HTTP server port for --local-homepage-dir (default: 8765)
 
 Kiosk Options:
   --user <name>                   Kiosk username (default: kiosk)
@@ -317,6 +322,16 @@ parse_args() {
       HOMEPAGE_URL="$2"
       shift 2
       ;;
+    --local-homepage-dir)
+      [[ $# -ge 2 ]] || die "--local-homepage-dir requires a value"
+      LOCAL_HOMEPAGE_DIR="$2"
+      shift 2
+      ;;
+    --local-homepage-port)
+      [[ $# -ge 2 ]] || die "--local-homepage-port requires a value"
+      LOCAL_HOMEPAGE_PORT="$2"
+      shift 2
+      ;;
     --user)
       [[ $# -ge 2 ]] || die "--user requires a value"
       KIOSK_USER="$2"
@@ -422,9 +437,19 @@ preflight() {
   chmod 0640 "$LOG_FILE"
   LOG_READY="true"
 
+  if [[ -n "$LOCAL_HOMEPAGE_DIR" ]]; then
+    [[ "$LOCAL_HOMEPAGE_PORT" =~ ^[0-9]+$ && "$LOCAL_HOMEPAGE_PORT" -ge 1024 && "$LOCAL_HOMEPAGE_PORT" -le 65535 ]] ||
+      die "Invalid --local-homepage-port '${LOCAL_HOMEPAGE_PORT}' (expected integer 1024-65535)."
+    [[ -d "$LOCAL_HOMEPAGE_DIR" ]] ||
+      die "Local homepage directory does not exist: ${LOCAL_HOMEPAGE_DIR}"
+    if [[ -z "$HOMEPAGE_URL" ]]; then
+      HOMEPAGE_URL="http://127.0.0.1:${LOCAL_HOMEPAGE_PORT}/"
+    fi
+  fi
+
   if [[ -z "$HOMEPAGE_URL" ]]; then
     usage >&2
-    die "Missing required --url argument."
+    die "Missing required --url or --local-homepage-dir argument."
   fi
 
   [[ "$HOMEPAGE_URL" =~ ^(https?|file):// ]] ||
@@ -537,6 +562,10 @@ install_packages() {
     pkgs+=(xorg-x11-server-Xwayland)
   fi
 
+  if [[ -n "$LOCAL_HOMEPAGE_DIR" ]]; then
+    pkgs+=(python3)
+  fi
+
   if [[ -n "$MGMT_PUBKEY" ]]; then
     pkgs+=(openssh-server sudo python3)
     if [[ -n "$MGMT_CIDR" ]]; then
@@ -618,6 +647,37 @@ configure_tmpfs_home() {
   fi
 
   log_ok "Mounted tmpfs (${TMPFS_HOME_SIZE}) on ${KIOSK_HOME}."
+}
+
+configure_local_homepage() {
+  if [[ -z "$LOCAL_HOMEPAGE_DIR" ]]; then
+    return 0
+  fi
+
+  log_info "Configuring local loopback HTTP server for '${LOCAL_HOMEPAGE_DIR}' on 127.0.0.1:${LOCAL_HOMEPAGE_PORT}..."
+
+  write_file_atomic "$LOCAL_HOMEPAGE_SERVICE" 0644 root:root <<EOF
+[Unit]
+Description=Local loopback HTTP server for kiosk homepage
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -m http.server ${LOCAL_HOMEPAGE_PORT} --bind 127.0.0.1 --directory ${LOCAL_HOMEPAGE_DIR}
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  if [[ "$CONFIGURE_SELINUX" == "true" && "$SELINUX_NEEDS_REBOOT" != "true" ]]; then
+    restorecon -RF "$LOCAL_HOMEPAGE_DIR" "$LOCAL_HOMEPAGE_SERVICE" >>"$LOG_FILE" 2>&1 || true
+  fi
+
+  systemctl daemon-reload >>"$LOG_FILE" 2>&1
+  systemctl enable --now kiosk-local-homepage.service >>"$LOG_FILE" 2>&1
+  log_ok "Local homepage server running on http://127.0.0.1:${LOCAL_HOMEPAGE_PORT}/"
 }
 
 configure_chromium_policy() {
@@ -1235,6 +1295,10 @@ verify_setup() {
     check "sshd.service active" systemctl is-active sshd.service
   fi
 
+  if [[ -n "$LOCAL_HOMEPAGE_DIR" ]]; then
+    check "kiosk-local-homepage.service active" systemctl is-active kiosk-local-homepage.service
+  fi
+
   if [[ "$CONFIGURE_GRUB" == "true" && -f /etc/default/grub ]]; then
     check "GRUB_TIMEOUT=0" grep -q '^GRUB_TIMEOUT=0$' /etc/default/grub
   fi
@@ -1251,6 +1315,7 @@ main() {
   install_packages
   configure_kiosk_user
   configure_tmpfs_home
+  configure_local_homepage
   configure_chromium_policy
   deploy_kiosk_wrapper
   configure_sddm
