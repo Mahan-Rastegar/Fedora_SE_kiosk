@@ -740,13 +740,14 @@ EOF
 set -Eeuo pipefail
 
 KIOSK_USER="${KIOSK_USER}"
+KIOSK_GROUP="\$(id -gn "\$KIOSK_USER")"
 KIOSK_HOME="${KIOSK_HOME}"
 WRAPPER_BIN="${WRAPPER_BIN}"
 
 [[ -d "\$KIOSK_HOME" ]] || exit 1
 
 install -d -m 0755 -o root -g root "\${KIOSK_HOME}/.local" "\${KIOSK_HOME}/.local/bin"
-install -d -m 0700 -o "\$KIOSK_USER" -g "\$KIOSK_USER" \\
+install -d -m 0700 -o "\$KIOSK_USER" -g "\$KIOSK_GROUP" \\
   "\${KIOSK_HOME}/.local/share" \\
   "\${KIOSK_HOME}/.local/state" \\
   "\${KIOSK_HOME}/.config" \\
