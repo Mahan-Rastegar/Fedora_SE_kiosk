@@ -586,8 +586,13 @@ preflight() {
   validate_regular_login_account "$KIOSK_USER" "Kiosk"
   validate_regular_login_account "$MGMT_USER" "Management"
 
-  [[ "$IDLE_TIMEOUT_SEC" =~ ^[0-9]+$ && "$IDLE_TIMEOUT_SEC" -ge 30 ]] ||
+  [[ "$IDLE_TIMEOUT_SEC" =~ ^[0-9]+$ ]] ||
     die "--idle must be an integer >= 30 (got: ${IDLE_TIMEOUT_SEC})"
+  while [[ ${#IDLE_TIMEOUT_SEC} -gt 1 && "$IDLE_TIMEOUT_SEC" == 0* ]]; do
+    IDLE_TIMEOUT_SEC="${IDLE_TIMEOUT_SEC:1}"
+  done
+  [[ ${#IDLE_TIMEOUT_SEC} -le 9 ]] && ((IDLE_TIMEOUT_SEC >= 30)) ||
+    die "--idle must be an integer >= 30 and no more than 9 digits (got: ${IDLE_TIMEOUT_SEC})"
 
   case "$OZONE_PLATFORM" in
   wayland | x11 | auto) ;;
@@ -809,13 +814,17 @@ configure_local_homepage() {
     useradd --system --user-group --no-create-home --home-dir /nonexistent \
       --shell /sbin/nologin "$LOCAL_HOMEPAGE_USER"
   else
-    local web_uid web_shell web_uid_min
+    local web_uid web_gid web_groups web_shell web_uid_min
     web_uid="$(id -u "$LOCAL_HOMEPAGE_USER")"
+    web_gid="$(id -g "$LOCAL_HOMEPAGE_USER")"
+    web_groups="$(id -G "$LOCAL_HOMEPAGE_USER")"
     web_shell="$(getent passwd "$LOCAL_HOMEPAGE_USER" | cut -d: -f7)"
     web_uid_min="$(awk '$1 == "UID_MIN" && $2 ~ /^[0-9]+$/ { print $2; exit }' /etc/login.defs 2>/dev/null || true)"
     web_uid_min="${web_uid_min:-1000}"
     [[ "$web_uid" =~ ^[0-9]+$ ]] && ((web_uid > 0 && web_uid < web_uid_min)) ||
       die "Existing ${LOCAL_HOMEPAGE_USER} account is not a system account."
+    [[ "$web_gid" =~ ^[0-9]+$ && "$web_gid" != "0" && "$web_groups" == "$web_gid" ]] ||
+      die "Existing ${LOCAL_HOMEPAGE_USER} account must have a non-root primary group and no supplementary groups."
     case "$web_shell" in */nologin|*/false) ;; *) die "Existing ${LOCAL_HOMEPAGE_USER} account must have a non-login shell." ;; esac
   fi
 
