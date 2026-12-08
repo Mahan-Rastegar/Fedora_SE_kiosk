@@ -142,3 +142,40 @@ json_escape() {
   s="${s//$'\n'/}"
   printf '%s' "$s"
 }
+
+set_kv_line() {
+  local file="$1"
+  local key="$2"
+  local value="$3"
+  local mode owner updated
+
+  mode="$(stat -c '%a' "$file")"
+  owner="$(stat -c '%u:%g' "$file")"
+  updated="$(awk -v k="$key" -v v="$value" '
+    BEGIN { replaced = 0 }
+    index($0, k "=") == 1 {
+      if (!replaced) {
+        print k "=" v
+        replaced = 1
+      }
+      next
+    }
+    { print }
+    END {
+      if (!replaced) {
+        print k "=" v
+      }
+    }
+  ' "$file")"
+
+  write_file_atomic "$file" "$mode" "$owner" <<<"$updated"
+}
+
+backup_once() {
+  local file="$1"
+  local bak="${file}.kiosk-orig"
+  if [[ -f "$file" && ! -f "$bak" ]]; then
+    cp -p "$file" "$bak"
+    log_info "Backed up ${file} -> ${bak}"
+  fi
+}
