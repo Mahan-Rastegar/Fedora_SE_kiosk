@@ -521,4 +521,9 @@ install_packages() {
     fi
   fi
 
-  dnf install -y --setopt=install_weak_deps=False "${pkgs[@]}" >> "$LOG_FILE" 2>&1
+  dnf install -y --setopt=install_weak_deps=False "${pkgs[@]}" >>"$LOG_FILE" 2>&1
+
+  local session_desktop="/usr/share/wayland-sessions/gnome-kiosk-script-wayland.desktop"
+  [[ -f "$session_desktop" ]] || die "Expected Wayland session file not found: ${session_desktop}"
+  log_ok "Packages installed."
+}
