@@ -10,6 +10,8 @@ HOMEPAGE_URL=""
 LOCAL_HOMEPAGE_DIR=""
 LOCAL_HOMEPAGE_PORT="8765"
 LOCAL_HOMEPAGE_SERVICE="/etc/systemd/system/kiosk-local-homepage.service"
+LOCAL_HOMEPAGE_BIN="/usr/local/libexec/kiosk-local-homepage.py"
+DISABLE_LOCAL_HOMEPAGE="false"
 IDLE_TIMEOUT_SEC="300"
 RELOGIN="true"
 OZONE_PLATFORM="wayland"
@@ -84,6 +86,7 @@ Homepage Options (provide --url, --local-homepage-dir, or both):
   --url <URL>                     Homepage/New Tab URL (http://, https://, or file://)
   --local-homepage-dir <dir>      Serve local directory over http://127.0.0.1:<port>/ (avoids file:// CORS)
   --local-homepage-port <port>    Local HTTP server port for --local-homepage-dir (default: 8765)
+  --disable-local-homepage        Stop and remove a previously configured local homepage server
 
 Kiosk Options:
   --user <name>                   Kiosk username (default: kiosk)
@@ -388,6 +391,10 @@ parse_args() {
       LOCAL_HOMEPAGE_PORT="$2"
       shift 2
       ;;
+    --disable-local-homepage)
+      DISABLE_LOCAL_HOMEPAGE="true"
+      shift
+      ;;
     --user)
       [[ $# -ge 2 ]] || die "--user requires a value"
       KIOSK_USER="$2"
@@ -506,9 +513,26 @@ preflight() {
       die "Invalid --local-homepage-port '${LOCAL_HOMEPAGE_PORT}' (expected integer 1024-65535)."
     [[ -d "$LOCAL_HOMEPAGE_DIR" ]] ||
       die "Local homepage directory does not exist: ${LOCAL_HOMEPAGE_DIR}"
+    LOCAL_HOMEPAGE_DIR="$(realpath -e -- "$LOCAL_HOMEPAGE_DIR")"
+    local kiosk_home_guess
+    if getent passwd "$KIOSK_USER" >/dev/null; then
+      kiosk_home_guess="$(getent passwd "$KIOSK_USER" | cut -d: -f6)"
+    else
+      kiosk_home_guess="/home/${KIOSK_USER}"
+    fi
+    kiosk_home_guess="$(realpath -m -- "$kiosk_home_guess")"
+    case "${LOCAL_HOMEPAGE_DIR}/" in
+      "${kiosk_home_guess}/"*)
+        die "Local homepage directory must not be inside the kiosk home (${kiosk_home_guess}), which may be mounted as tmpfs."
+        ;;
+    esac
     if [[ -z "$HOMEPAGE_URL" ]]; then
       HOMEPAGE_URL="http://127.0.0.1:${LOCAL_HOMEPAGE_PORT}/"
     fi
+  fi
+
+  if [[ "$DISABLE_LOCAL_HOMEPAGE" == "true" && -n "$LOCAL_HOMEPAGE_DIR" ]]; then
+    die "--disable-local-homepage cannot be combined with --local-homepage-dir."
   fi
 
   if [[ -z "$HOMEPAGE_URL" ]]; then
@@ -719,34 +743,176 @@ configure_tmpfs_home() {
 }
 
 configure_local_homepage() {
+  if [[ "$DISABLE_LOCAL_HOMEPAGE" == "true" ]]; then
+    log_info "Disabling previously configured local homepage service..."
+    systemctl disable --now kiosk-local-homepage.service >>"$LOG_FILE" 2>&1 || true
+    rm -f "$LOCAL_HOMEPAGE_SERVICE" "$LOCAL_HOMEPAGE_BIN"
+    systemctl daemon-reload >>"$LOG_FILE" 2>&1
+    log_ok "Local homepage service and helper removed."
+    return 0
+  fi
+
   if [[ -z "$LOCAL_HOMEPAGE_DIR" ]]; then
     return 0
   fi
 
-  log_info "Configuring local loopback HTTP server for '${LOCAL_HOMEPAGE_DIR}' on 127.0.0.1:${LOCAL_HOMEPAGE_PORT}..."
+  log_info "Configuring restricted local HTTP server for '${LOCAL_HOMEPAGE_DIR}' on 127.0.0.1:${LOCAL_HOMEPAGE_PORT}..."
+
+  runuser -u "$KIOSK_USER" -- test -r "$LOCAL_HOMEPAGE_DIR" -a -x "$LOCAL_HOMEPAGE_DIR" ||
+    die "Kiosk user '${KIOSK_USER}' cannot read/traverse ${LOCAL_HOMEPAGE_DIR}; adjust site directory permissions."
+
+  local homepage_dir_python
+  homepage_dir_python="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$LOCAL_HOMEPAGE_DIR")"
+
+  write_file_atomic "$LOCAL_HOMEPAGE_BIN" 0755 root:root <<PYEOF
+#!/usr/bin/python3
+"""Read-only, loopback-only static file server for the kiosk homepage."""
+import http.server
+import mimetypes
+import pathlib
+import shutil
+import urllib.parse
+
+ROOT = pathlib.Path(${homepage_dir_python}).resolve(strict=True)
+PORT = ${LOCAL_HOMEPAGE_PORT}
+
+class SafeHomepageHandler(http.server.BaseHTTPRequestHandler):
+    server_version = "KioskHomepage/1.0"
+
+    def _target(self):
+        try:
+            path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path, errors="strict")
+        except (UnicodeDecodeError, ValueError):
+            raise PermissionError
+        if "\x00" in path or "\\" in path:
+            raise PermissionError
+        parts = [part for part in path.split("/") if part not in ("", ".")]
+        if any(part == ".." or part.startswith(".") for part in parts):
+            raise PermissionError
+        candidate = ROOT.joinpath(*parts).resolve(strict=True)
+        try:
+            candidate.relative_to(ROOT)
+        except ValueError:
+            raise PermissionError
+        if candidate.is_dir():
+            for name in ("index.html", "index.htm"):
+                try:
+                    index = (candidate / name).resolve(strict=True)
+                except FileNotFoundError:
+                    continue
+                try:
+                    index.relative_to(ROOT)
+                except ValueError:
+                    continue
+                if index.is_file():
+                    return index
+            raise FileNotFoundError
+        if not candidate.is_file():
+            raise FileNotFoundError
+        return candidate
+
+    def _serve(self, head_only=False):
+        try:
+            target = self._target()
+            stream = target.open("rb")
+        except PermissionError:
+            self.send_error(404)
+            return
+        except (FileNotFoundError, OSError):
+            self.send_error(404)
+            return
+        with stream:
+            stat = target.stat()
+            content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(stat.st_size))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            if not head_only:
+                shutil.copyfileobj(stream, self.wfile)
+
+    def do_GET(self):
+        self._serve()
+
+    def do_HEAD(self):
+        self._serve(head_only=True)
+
+    def log_message(self, fmt, *args):
+        print("%s - %s" % (self.address_string(), fmt % args))
+
+class LoopbackHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+if __name__ == "__main__":
+    LoopbackHTTPServer(("127.0.0.1", PORT), SafeHomepageHandler).serve_forever()
+PYEOF
 
   write_file_atomic "$LOCAL_HOMEPAGE_SERVICE" 0644 root:root <<EOF
 [Unit]
-Description=Local loopback HTTP server for kiosk homepage
-After=network.target
+Description=Restricted loopback HTTP server for kiosk homepage
+After=local-fs.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 -m http.server ${LOCAL_HOMEPAGE_PORT} --bind 127.0.0.1 --directory ${LOCAL_HOMEPAGE_DIR}
-Restart=always
+User=${KIOSK_USER}
+Group=$(id -gn "$KIOSK_USER")
+WorkingDirectory=/
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 ${LOCAL_HOMEPAGE_BIN}
+Restart=on-failure
 RestartSec=2
+UMask=0027
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
   if [[ "$CONFIGURE_SELINUX" == "true" && "$SELINUX_NEEDS_REBOOT" != "true" ]]; then
-    restorecon -RF "$LOCAL_HOMEPAGE_DIR" "$LOCAL_HOMEPAGE_SERVICE" >>"$LOG_FILE" 2>&1 || true
+    restorecon -RF "$LOCAL_HOMEPAGE_DIR" "$LOCAL_HOMEPAGE_BIN" "$LOCAL_HOMEPAGE_SERVICE" >>"$LOG_FILE" 2>&1 || true
   fi
 
   systemctl daemon-reload >>"$LOG_FILE" 2>&1
-  systemctl enable --now kiosk-local-homepage.service >>"$LOG_FILE" 2>&1
-  log_ok "Local homepage server running on http://127.0.0.1:${LOCAL_HOMEPAGE_PORT}/"
+  if [[ "$SELINUX_NEEDS_REBOOT" == "true" ]]; then
+    systemctl enable kiosk-local-homepage.service >>"$LOG_FILE" 2>&1
+    log_warn "Local homepage service enabled for next boot; SELinux relabel/reboot is required before starting it."
+  else
+    systemctl enable --now kiosk-local-homepage.service >>"$LOG_FILE" 2>&1
+    python3 - "$LOCAL_HOMEPAGE_PORT" <<'PYEOF'
+import sys
+import time
+import urllib.error
+import urllib.request
+url = "http://127.0.0.1:%s/" % sys.argv[1]
+last_error = None
+for _ in range(10):
+    try:
+        with urllib.request.urlopen(url, timeout=2) as response:
+            if response.status == 200:
+                break
+            last_error = "unexpected HTTP status %s" % response.status
+    except Exception as exc:
+        last_error = str(exc)
+    time.sleep(1)
+else:
+    raise SystemExit("Local homepage HTTP health check failed: %s" % last_error)
+PYEOF
+    log_ok "Local homepage responds on http://127.0.0.1:${LOCAL_HOMEPAGE_PORT}/"
+  fi
 }
 
 configure_chromium_policy() {
@@ -763,6 +929,9 @@ configure_chromium_policy() {
     local default_origin entry esc_entry i
     default_origin="$(extract_url_origin "$HOMEPAGE_URL")"
     allow_entries+=("$default_origin")
+    if [[ -n "$LOCAL_HOMEPAGE_DIR" ]]; then
+      allow_entries+=("http://127.0.0.1:${LOCAL_HOMEPAGE_PORT}/*")
+    fi
     for entry in "${ALLOW_URLS[@]}"; do
       if [[ "$entry" != "$default_origin" ]]; then
         allow_entries+=("$entry")
