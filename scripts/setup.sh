@@ -782,3 +782,27 @@ EOF
   systemctl restart kiosk-home-init.service >>"$LOG_FILE" 2>&1
   log_ok "Wrapper and kiosk-home-init.service deployed: ${WRAPPER_BIN} -> ${KIOSK_HOME}/.local/bin/gnome-kiosk-script"
 }
+
+configure_sddm() {
+  log_info "Configuring SDDM autologin..."
+
+  local autologin_file="/etc/sddm.conf.d/99-autologin.conf"
+  local conflicts
+
+  conflicts="$(grep -rln '\[Autologin\]' /etc/sddm.conf /etc/sddm.conf.d/ 2>/dev/null |
+    grep -v "^${autologin_file}$" || true)"
+  if [[ -n "$conflicts" ]]; then
+    log_warn "Other SDDM config(s) also define [Autologin]: $(tr '\n' ' ' <<<"$conflicts")"
+  fi
+
+  write_file_atomic "$autologin_file" 0644 root:root <<EOF
+[Autologin]
+User=${KIOSK_USER}
+Session=gnome-kiosk-script-wayland
+Relogin=${RELOGIN}
+EOF
+
+  systemctl set-default graphical.target >>"$LOG_FILE" 2>&1
+  systemctl enable --force sddm.service >>"$LOG_FILE" 2>&1
+  log_ok "SDDM autologin configured (Relogin=${RELOGIN})."
+}
