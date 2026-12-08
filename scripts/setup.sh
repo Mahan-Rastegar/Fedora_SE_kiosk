@@ -236,8 +236,10 @@ validate_ipv4_address() {
   local addr="$1" octet value
   [[ "$addr" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
   for octet in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"; do
+    # Reject zero-padded octets rather than passing ambiguous IPv4 text to
+    # firewalld or other parsers that may interpret it differently.
+    [[ "$octet" == "0" || "$octet" != 0* ]] || return 1
     value="$octet"
-    while [[ ${#value} -gt 1 && "$value" == 0* ]]; do value="${value:1}"; done
     ((10#$value <= 255)) || return 1
   done
 }
@@ -294,7 +296,7 @@ validate_cidr() {
     addr="${cidr%/*}"
     prefix="${cidr#*/}"
     [[ -n "$addr" && -n "$prefix" && "$cidr" == "${addr}/${prefix}" ]] || return 1
-    [[ "$prefix" =~ ^[0-9]+$ && ${#prefix} -le 3 ]] || return 1
+    [[ "$prefix" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
   else
     addr="$cidr"
   fi
