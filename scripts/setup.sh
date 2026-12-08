@@ -69,3 +69,51 @@ on_err() {
 }
 
 trap 'on_err $? $LINENO "$BASH_COMMAND"' ERR
+
+# Core Helpers
+
+usage() {
+  cat <<'EOF'
+Usage: sudo ./setup.sh --url <URL> [OPTIONS]
+
+Required:
+  --url <URL>                     Homepage/New Tab URL (http://, https://, or file://)
+
+Kiosk Options:
+  --user <name>                   Kiosk username (default: kiosk)
+  --idle <seconds>                Idle timeout before session wipe (default: 300, min: 30)
+  --ozone-platform <mode>         Chromium backend: wayland, x11, or auto (default: wayland)
+  --kiosk-mode                    Launch Chromium with --kiosk (chromeless fullscreen)
+  --restrict-urls                 Block all URLs ("*") except homepage origin & --allow-url entries
+  --allow-url <pattern>           Additional Chromium URLAllowlist pattern (repeatable; implies --restrict-urls)
+  --relogin                       Enable SDDM Relogin=true (default)
+  --no-relogin                    Disable SDDM Relogin (Relogin=false)
+  --tmpfs-size <size>             tmpfs size for kiosk $HOME (default: 512M)
+  --skip-tmpfs-home               Keep kiosk $HOME on disk (removes prior tmpfs fstab entry)
+  --selinux-mode <mode>           SELinux mode: enforcing or permissive (default: enforcing)
+  --skip-selinux                  Skip SELinux xguest_u confinement and booleans
+  --skip-grub                     Skip GRUB2 instant-boot changes
+
+Remote Management Options (Ansible / Semaphore UI):
+  --mgmt-user <name>              Ansible SSH management user (default: ansible-mgmt)
+  --mgmt-pubkey <key|path>        SSH public key string or .pub file path (enables SSH setup)
+  --mgmt-cidr <cidr>              Restrict SSH port 22 in firewalld to IPv4/IPv6 IP or CIDR
+
+General:
+  --log-file <path>               Log file path (default: /var/log/fedora-kiosk-setup.log)
+  -h, --help                      Show this help message
+
+Tip: On a new Fedora release, validate once with --selinux-mode permissive and inspect
+     'ausearch -m avc -ts recent' after boot before rolling out enforcing mode fleet-wide.
+
+Example:
+  sudo ./setup.sh \
+    --url "https://portal.example.org" \
+    --idle 300 \
+    --restrict-urls \
+    --allow-url "https://login.example.org" \
+    --tmpfs-size 512M \
+    --mgmt-pubkey /root/ansible-mgmt.pub \
+    --mgmt-cidr 10.20.0.10/32
+EOF
+}
