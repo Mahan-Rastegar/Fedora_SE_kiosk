@@ -295,3 +295,12 @@ extract_url_port() {
   fi
   printf '%s' "$port"
 }
+
+extract_url_origin() {
+  local url="$1"
+  if [[ "$url" =~ ^(https?://[^/?#]+) ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  else
+    printf '%s' "$url"
+  fi
+}
