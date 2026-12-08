@@ -117,3 +117,18 @@ Example:
     --mgmt-cidr 10.20.0.10/32
 EOF
 }
+
+write_file_atomic() {
+  local dest="$1"
+  local mode="$2"
+  local owner="$3"
+  local dir tmp
+
+  dir="$(dirname "$dest")"
+  mkdir -p "$dir"
+  tmp="$(mktemp "${dir}/.tmp.XXXXXX")"
+  cat >"$tmp"
+  chmod "$mode" "$tmp"
+  chown "$owner" "$tmp"
+  mv -f "$tmp" "$dest"
+}
