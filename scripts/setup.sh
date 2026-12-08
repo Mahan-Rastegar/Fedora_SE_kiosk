@@ -892,3 +892,30 @@ configure_selinux() {
     log_ok "SELinux enforcing with xguest_u confinement and hardened booleans applied."
   fi
 }
+
+configure_ssh_lockdown() {
+  log_info "Blocking SSH login for passwordless kiosk user '${KIOSK_USER}'..."
+
+  if [[ -f "$LEGACY_SSH_DENY_DROPIN" ]]; then
+    rm -f "$LEGACY_SSH_DENY_DROPIN"
+    log_info "Removed legacy ${LEGACY_SSH_DENY_DROPIN}."
+  fi
+
+  write_file_atomic "$SSH_DENY_DROPIN" 0644 root:root <<EOF
+DenyUsers ${KIOSK_USER}
+PermitEmptyPasswords no
+EOF
+
+  if [[ "$CONFIGURE_SELINUX" == "true" && "$SELINUX_NEEDS_REBOOT" != "true" ]]; then
+    restorecon -F "$SSH_DENY_DROPIN" >>"$LOG_FILE" 2>&1 || true
+  fi
+
+  if command -v sshd &>/dev/null && compgen -G '/etc/ssh/ssh_host_*_key' >/dev/null; then
+    sshd -t >>"$LOG_FILE" 2>&1 || die "sshd_config validation failed after adding ${SSH_DENY_DROPIN}."
+    if systemctl is-active --quiet sshd.service; then
+      systemctl reload sshd.service >>"$LOG_FILE" 2>&1
+    fi
+  fi
+
+  log_ok "SSH explicitly denied for '${KIOSK_USER}' (${SSH_DENY_DROPIN})."
+}
