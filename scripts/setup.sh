@@ -276,3 +276,22 @@ validate_cidr() {
   fi
   return 0
 }
+
+extract_url_port() {
+  local url="$1"
+  local rest authority port=""
+
+  [[ "$url" =~ ^https?:// ]] || return 0
+  rest="${url#*://}"
+  authority="${rest%%/*}"
+  authority="${authority%%\?*}"
+  authority="${authority%%#*}"
+  authority="${authority##*@}"
+
+  if [[ "$authority" =~ ^\[[^]]+\]:([0-9]+)$ ]]; then
+    port="${BASH_REMATCH[1]}"
+  elif [[ "$authority" =~ ^[^:]+:([0-9]+)$ ]]; then
+    port="${BASH_REMATCH[1]}"
+  fi
+  printf '%s' "$port"
+}
