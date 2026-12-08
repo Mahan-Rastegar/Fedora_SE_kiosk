@@ -488,3 +488,37 @@ preflight() {
 
   log_info "Config: user=${KIOSK_USER} idle=${IDLE_TIMEOUT_SEC}s ozone=${OZONE_PLATFORM} kiosk_mode=${KIOSK_MODE} restrict_urls=${RESTRICT_URLS} relogin=${RELOGIN} tmpfs_home=${CONFIGURE_TMPFS_HOME}(${TMPFS_HOME_SIZE}) selinux=${CONFIGURE_SELINUX}(${SELINUX_MODE}) grub=${CONFIGURE_GRUB} mgmt=$([[ -n "$MGMT_PUBKEY" ]] && echo "$MGMT_USER" || echo disabled)"
 }
+
+# Provisioning Steps
+
+install_packages() {
+  log_info "Installing required packages..."
+
+  local pkgs=(
+    chromium
+    gnome-kiosk
+    gnome-kiosk-script-session
+    sddm
+    dejavu-sans-fonts
+    mesa-dri-drivers
+    glib2
+    procps-ng
+    util-linux
+    jq
+    policycoreutils
+    policycoreutils-python-utils
+    selinux-policy-targeted
+  )
+
+  if [[ "$OZONE_PLATFORM" == "x11" || "$OZONE_PLATFORM" == "auto" ]]; then
+    pkgs+=(xorg-x11-server-Xwayland)
+  fi
+
+  if [[ -n "$MGMT_PUBKEY" ]]; then
+    pkgs+=(openssh-server sudo python3)
+    if [[ -n "$MGMT_CIDR" ]]; then
+      pkgs+=(firewalld)
+    fi
+  fi
+
+  dnf install -y --setopt=install_weak_deps=False "${pkgs[@]}" >> "$LOG_FILE" 2>&1
