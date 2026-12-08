@@ -21,6 +21,7 @@ SELINUX_MODE="enforcing"
 MGMT_USER="ansible-mgmt"
 MGMT_PUBKEY=""
 MGMT_CIDR=""
+EXTRA_SSH_USERS=()
 LOG_FILE="/var/log/fedora-kiosk-setup.log"
 
 KIOSK_HOME=""
@@ -98,6 +99,7 @@ Remote Management Options (Ansible / Semaphore UI):
   --mgmt-user <name>              Ansible SSH management user (default: ansible-mgmt)
   --mgmt-pubkey <key|path>        SSH public key string or .pub file path (enables SSH setup)
   --mgmt-cidr <cidr>              Restrict SSH port 22 in firewalld to IPv4/IPv6 IP or CIDR
+  --allow-ssh-user <name>         Additional SSH username to include in AllowUsers (repeatable)
 
 General:
   --log-file <path>               Log file path (default: /var/log/fedora-kiosk-setup.log)
@@ -389,6 +391,11 @@ parse_args() {
       MGMT_CIDR="$2"
       shift 2
       ;;
+    --allow-ssh-user)
+      [[ $# -ge 2 ]] || die "--allow-ssh-user requires a value"
+      EXTRA_SSH_USERS+=("$2")
+      shift 2
+      ;;
     --log-file)
       [[ $# -ge 2 ]] || die "--log-file requires a value"
       LOG_FILE="$2"
@@ -451,6 +458,22 @@ preflight() {
   if [[ -n "$MGMT_CIDR" && -z "$MGMT_PUBKEY" ]]; then
     die "--mgmt-cidr requires --mgmt-pubkey so SSH management is explicitly configured."
   fi
+
+  if [[ ${#EXTRA_SSH_USERS[@]} -gt 0 && -z "$MGMT_PUBKEY" ]]; then
+    die "--allow-ssh-user requires --mgmt-pubkey so SSH management is explicitly configured."
+  fi
+
+  if [[ -n "$MGMT_PUBKEY" && -n "${SUDO_USER:-}" && "$MGMT_USER" == "$SUDO_USER" ]]; then
+    die "--mgmt-user cannot be the invoking sudo user ('${SUDO_USER}'); it would lock its password and overwrite its authorized_keys."
+  fi
+
+  local extra_u
+  for extra_u in "${EXTRA_SSH_USERS[@]}"; do
+    [[ "$extra_u" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] ||
+      die "Invalid --allow-ssh-user name: ${extra_u}"
+    [[ "$extra_u" != "$KIOSK_USER" ]] ||
+      die "--allow-ssh-user cannot include the passwordless kiosk user '${KIOSK_USER}'."
+  done
 
   if [[ -n "$MGMT_CIDR" ]]; then
     validate_cidr "$MGMT_CIDR" ||
@@ -959,13 +982,21 @@ configure_remote_mgmt() {
     log_info "Removed legacy ${LEGACY_SSH_HARDEN_DROPIN}."
   fi
 
+  local allow_users_line="${MGMT_USER}"
+  local extra_u
+  for extra_u in "${EXTRA_SSH_USERS[@]}"; do
+    if [[ " ${allow_users_line} " != *" ${extra_u} "* ]]; then
+      allow_users_line+=" ${extra_u}"
+    fi
+  done
+
   write_file_atomic "$SSH_HARDEN_DROPIN" 0644 root:root <<EOF
 PermitRootLogin no
 PasswordAuthentication no
 PermitEmptyPasswords no
 KbdInteractiveAuthentication no
 PubkeyAuthentication yes
-AllowUsers ${MGMT_USER}
+AllowUsers ${allow_users_line}
 EOF
 
   if ! compgen -G '/etc/ssh/ssh_host_*_key' >/dev/null; then
@@ -1105,13 +1136,17 @@ _check_sshd_effective_deny() {
 }
 
 _check_sshd_effective_hardening() {
-  local cfg
+  local cfg extra_u
   cfg="$(sshd -T 2>/dev/null)" || return 1
   grep -Fxq "permitrootlogin no" <<<"$cfg" &&
     grep -Fxq "passwordauthentication no" <<<"$cfg" &&
     grep -Fxq "permitemptypasswords no" <<<"$cfg" &&
     grep -Fxq "kbdinteractiveauthentication no" <<<"$cfg" &&
-    _check_sshd_list_contains "allowusers" "$MGMT_USER"
+    _check_sshd_list_contains "allowusers" "$MGMT_USER" ||
+    return 1
+  for extra_u in "${EXTRA_SSH_USERS[@]}"; do
+    _check_sshd_list_contains "allowusers" "$extra_u" || return 1
+  done
 }
 
 _check_selinux_mode() {
