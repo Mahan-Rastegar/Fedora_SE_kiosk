@@ -687,7 +687,7 @@ trap 'kill 0' EXIT
 
 IDLE_LIMIT_MS=${idle_ms}
 KIOSK_UID="\$(id -u)"
-PROFILE_BASE="\${XDG_RUNTIME_DIR:-\$HOME/.cache}"
+PROFILE_BASE="\$HOME/.cache"
 mkdir -p "\$PROFILE_BASE"
 PROFILE_DIR="\${PROFILE_BASE}/kiosk-chromium-profile"
 
