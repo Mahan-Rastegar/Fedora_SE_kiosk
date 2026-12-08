@@ -661,3 +661,124 @@ EOF
   jq empty "$policy_file" || die "Generated Chromium policy failed JSON validation."
   log_ok "Chromium policy deployed and validated."
 }
+
+deploy_kiosk_wrapper() {
+  log_info "Deploying gnome-kiosk watchdog, idle-reset wrapper, and boot-time home initializer..."
+
+  local idle_ms=$((IDLE_TIMEOUT_SEC * 1000))
+  local ozone_flag kiosk_flag=""
+
+  if [[ "$OZONE_PLATFORM" == "auto" ]]; then
+    ozone_flag="--ozone-platform-hint=auto"
+  else
+    ozone_flag="--ozone-platform=${OZONE_PLATFORM}"
+  fi
+
+  if [[ "$KIOSK_MODE" == "true" ]]; then
+    kiosk_flag=$' \\\n    --kiosk'
+  fi
+
+  write_file_atomic "$WRAPPER_BIN" 0755 root:root <<EOF
+#!/bin/sh
+# Ephemeral Chromium watchdog and GNOME Mutter D-Bus idle-reset wrapper.
+# Resets browser session after ${IDLE_TIMEOUT_SEC}s of inactivity.
+
+trap 'kill 0' EXIT
+
+IDLE_LIMIT_MS=${idle_ms}
+KIOSK_UID="\$(id -u)"
+PROFILE_BASE="\${XDG_RUNTIME_DIR:-\$HOME/.cache}"
+mkdir -p "\$PROFILE_BASE"
+PROFILE_DIR="\${PROFILE_BASE}/kiosk-chromium-profile"
+
+# Poll Mutter IdleMonitor every 10s; reset once after user activity stops.
+(
+  active=0
+  while true; do
+    sleep 10
+    idle_ms=\$(gdbus call --session \\
+      --dest org.gnome.Mutter.IdleMonitor \\
+      --object-path /org/gnome/Mutter/IdleMonitor/Core \\
+      --method org.gnome.Mutter.IdleMonitor.GetIdletime 2>/dev/null \\
+      | sed -n 's/.* \\([0-9][0-9]*\\).*/\\1/p')
+    [ -z "\$idle_ms" ] && continue
+
+    if [ "\$idle_ms" -lt 15000 ]; then
+      active=1
+    elif [ "\$active" -eq 1 ] && [ "\$idle_ms" -ge "\$IDLE_LIMIT_MS" ]; then
+      pkill -TERM -u "\$KIOSK_UID" -f "\$PROFILE_DIR" 2>/dev/null || true
+      sleep 3
+      pkill -KILL -u "\$KIOSK_UID" -f "\$PROFILE_DIR" 2>/dev/null || true
+      active=0
+    fi
+  done
+) &
+
+# Main watchdog loop: wipe private ephemeral profile before every launch.
+while true; do
+  rm -rf "\$PROFILE_DIR"
+  chromium-browser \\
+    ${ozone_flag}${kiosk_flag} \\
+    --user-data-dir="\$PROFILE_DIR" \\
+    --no-first-run \\
+    --no-default-browser-check \\
+    --disable-dev-shm-usage \\
+    --disable-pinch
+  sleep 1
+done
+EOF
+
+  sh -n "$WRAPPER_BIN" || die "Syntax check failed for ${WRAPPER_BIN}."
+
+  if [[ -f "$LEGACY_TMPFILES_CONF" ]]; then
+    rm -f "$LEGACY_TMPFILES_CONF"
+    log_info "Removed legacy ${LEGACY_TMPFILES_CONF}."
+  fi
+
+  write_file_atomic "$HOME_INIT_BIN" 0755 root:root <<EOF
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+KIOSK_USER="${KIOSK_USER}"
+KIOSK_HOME="${KIOSK_HOME}"
+WRAPPER_BIN="${WRAPPER_BIN}"
+
+[[ -d "\$KIOSK_HOME" ]] || exit 1
+
+install -d -m 0755 -o root -g root "\${KIOSK_HOME}/.local" "\${KIOSK_HOME}/.local/bin"
+install -d -m 0700 -o "\$KIOSK_USER" -g "\$KIOSK_USER" \\
+  "\${KIOSK_HOME}/.local/share" \\
+  "\${KIOSK_HOME}/.local/state" \\
+  "\${KIOSK_HOME}/.config" \\
+  "\${KIOSK_HOME}/.cache"
+
+ln -sfn "\$WRAPPER_BIN" "\${KIOSK_HOME}/.local/bin/gnome-kiosk-script"
+
+if command -v selinuxenabled &>/dev/null && selinuxenabled; then
+  restorecon -RF "\$KIOSK_HOME" || true
+fi
+EOF
+
+  bash -n "$HOME_INIT_BIN" || die "Syntax check failed for ${HOME_INIT_BIN}."
+
+  write_file_atomic "$HOME_INIT_SERVICE" 0644 root:root <<EOF
+[Unit]
+Description=Prepare ephemeral Fedora kiosk home directory
+RequiresMountsFor=${KIOSK_HOME}
+After=local-fs.target
+Before=display-manager.service sddm.service
+
+[Service]
+Type=oneshot
+ExecStart=${HOME_INIT_BIN}
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target graphical.target
+EOF
+
+  systemctl daemon-reload >>"$LOG_FILE" 2>&1
+  systemctl enable kiosk-home-init.service >>"$LOG_FILE" 2>&1
+  systemctl restart kiosk-home-init.service >>"$LOG_FILE" 2>&1
+  log_ok "Wrapper and kiosk-home-init.service deployed: ${WRAPPER_BIN} -> ${KIOSK_HOME}/.local/bin/gnome-kiosk-script"
+}
