@@ -13,7 +13,7 @@ flowchart TD
     SDDM["SDDM Display Manager"]
     SDDM_Cfg[("/etc/sddm.conf.d/*")]
     Kiosk["gnome-kiosk (Wayland)<br/>Single-window fullscreen; no desktop shell"]
-    Script[["gnome-kiosk-script<br/>Wipes /tmp/kiosk-chromium-profile"]]
+    Script["gnome-kiosk-script<br/>Wipes /tmp/kiosk-chromium-profile"]
     Idle(["D-Bus IdleMonitor Watcher<br/>Runs in background"])
     Chrome["Chromium (XWayland)"]
     Policy{{"/etc/chromium/policies/managed/<br/>kiosk-policy.json"}}
