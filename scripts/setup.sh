@@ -1014,3 +1014,23 @@ EOF
 
   log_ok "Ansible SSH management configured for '${MGMT_USER}'."
 }
+
+configure_grub() {
+  if [[ "$CONFIGURE_GRUB" != "true" ]]; then
+    log_warn "GRUB2 configuration skipped (--skip-grub)."
+    return 0
+  fi
+
+  local grub_default="/etc/default/grub"
+  if [[ ! -f "$grub_default" ]]; then
+    log_warn "${grub_default} not found; skipping GRUB2 configuration."
+    return 0
+  fi
+
+  log_info "Configuring GRUB2 instant hidden boot..."
+  backup_once "$grub_default"
+  set_kv_line "$grub_default" "GRUB_TIMEOUT" "0"
+  set_kv_line "$grub_default" "GRUB_TIMEOUT_STYLE" "hidden"
+  grub2-mkconfig -o /boot/grub2/grub.cfg >>"$LOG_FILE" 2>&1
+  log_ok "GRUB2 updated."
+}
