@@ -535,7 +535,6 @@ configure_kiosk_user() {
     useradd -m -s /bin/bash "$KIOSK_USER"
   fi
 
-  # Passwordless local account (status NP in /etc/shadow); SSH is explicitly denied.
   passwd -d "$KIOSK_USER" >>"$LOG_FILE" 2>&1
   gpasswd -d "$KIOSK_USER" wheel &>/dev/null || true
 
@@ -590,4 +589,75 @@ configure_tmpfs_home() {
   fi
 
   log_ok "Mounted tmpfs (${TMPFS_HOME_SIZE}) on ${KIOSK_HOME}."
+}
+
+configure_chromium_policy() {
+  log_info "Writing Chromium managed policy..."
+
+  local policy_file="/etc/chromium/policies/managed/kiosk-policy.json"
+  local safe_url blocklist_json allowlist_section=""
+
+  safe_url="$(json_escape "$HOMEPAGE_URL")"
+
+  if [[ "$RESTRICT_URLS" == "true" ]]; then
+    blocklist_json='    "*"'
+    local -a allow_entries=()
+    local default_origin entry esc_entry i
+    default_origin="$(extract_url_origin "$HOMEPAGE_URL")"
+    allow_entries+=("$default_origin")
+    for entry in "${ALLOW_URLS[@]}"; do
+      if [[ "$entry" != "$default_origin" ]]; then
+        allow_entries+=("$entry")
+      fi
+    done
+
+    allowlist_section=$',\n  "URLAllowlist": ['
+    for i in "${!allow_entries[@]}"; do
+      esc_entry="$(json_escape "${allow_entries[$i]}")"
+      if [[ "$i" -gt 0 ]]; then
+        allowlist_section+=","
+      fi
+      allowlist_section+=$'\n    "'"${esc_entry}"'"'
+    done
+    allowlist_section+=$'\n  ]'
+  else
+    blocklist_json=$'    "chrome://settings",\n    "chrome://flags",\n    "chrome://extensions",\n    "chrome://downloads"'
+    if [[ "$HOMEPAGE_URL" != file://* ]]; then
+      blocklist_json+=$',\n    "file://*"'
+    fi
+  fi
+
+  write_file_atomic "$policy_file" 0644 root:root <<EOF
+{
+  "HomepageLocation": "${safe_url}",
+  "NewTabPageLocation": "${safe_url}",
+  "HomepageIsNewTabPage": false,
+  "ShowHomeButton": true,
+  "RestoreOnStartup": 4,
+  "RestoreOnStartupURLs": [
+    "${safe_url}"
+  ],
+  "ClearBrowsingDataOnExitList": [
+    "browsing_history",
+    "download_history",
+    "cookies_and_other_site_data",
+    "cached_images_and_files",
+    "password_signin",
+    "autofill",
+    "site_settings",
+    "hosted_app_data"
+  ],
+  "DeveloperToolsAvailability": 2,
+  "DownloadRestrictions": 3,
+  "IncognitoModeAvailability": 1,
+  "PasswordManagerEnabled": false,
+  "BookmarkBarEnabled": false,
+  "URLBlocklist": [
+${blocklist_json}
+  ]${allowlist_section}
+}
+EOF
+
+  jq empty "$policy_file" || die "Generated Chromium policy failed JSON validation."
+  log_ok "Chromium policy deployed and validated."
 }
