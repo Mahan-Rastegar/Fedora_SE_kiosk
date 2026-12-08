@@ -546,3 +546,48 @@ configure_kiosk_user() {
 
   log_ok "Passwordless kiosk user ready (${KIOSK_HOME})."
 }
+
+configure_tmpfs_home() {
+  local current_fstype current_target
+  current_fstype="$(findmnt -n -o FSTYPE --target "$KIOSK_HOME" 2>/dev/null || true)"
+  current_target="$(findmnt -n -o TARGET --target "$KIOSK_HOME" 2>/dev/null || true)"
+
+  if [[ "$CONFIGURE_TMPFS_HOME" != "true" ]]; then
+    log_info "tmpfs home disabled (--skip-tmpfs-home); ensuring ${KIOSK_HOME} stays on disk..."
+    if awk -v mp="$KIOSK_HOME" '!/^[[:space:]]*#/ && $2 == mp && $3 == "tmpfs" {found=1} END {exit !found}' /etc/fstab; then
+      backup_once /etc/fstab
+      remove_fstab_tmpfs_entry /etc/fstab "$KIOSK_HOME"
+      systemctl daemon-reload >>"$LOG_FILE" 2>&1
+      log_info "Removed previous tmpfs entry for ${KIOSK_HOME} from /etc/fstab."
+    fi
+    if [[ "$current_fstype" == "tmpfs" && "$current_target" == "$KIOSK_HOME" ]]; then
+      if umount "$KIOSK_HOME" >>"$LOG_FILE" 2>&1; then
+        log_ok "Unmounted tmpfs from ${KIOSK_HOME}."
+      else
+        log_warn "Could not unmount busy tmpfs on ${KIOSK_HOME}; reboot to switch back to on-disk home."
+      fi
+    fi
+    return 0
+  fi
+
+  log_info "Configuring RAM-backed tmpfs on ${KIOSK_HOME} (replaces pam_namespace)..."
+
+  local uid gid fstab_entry
+  uid="$(id -u "$KIOSK_USER")"
+  gid="$(id -g "$KIOSK_USER")"
+  fstab_entry="tmpfs ${KIOSK_HOME} tmpfs defaults,nosuid,nodev,size=${TMPFS_HOME_SIZE},uid=${uid},gid=${gid},mode=0700 0 0"
+
+  backup_once /etc/fstab
+  upsert_fstab_entry /etc/fstab "$KIOSK_HOME" "$fstab_entry"
+
+  systemctl daemon-reload >>"$LOG_FILE" 2>&1
+
+  local mount_opts="nosuid,nodev,size=${TMPFS_HOME_SIZE},uid=${uid},gid=${gid},mode=0700"
+  if [[ "$current_fstype" == "tmpfs" && "$current_target" == "$KIOSK_HOME" ]]; then
+    mount -o "remount,${mount_opts}" "$KIOSK_HOME" >>"$LOG_FILE" 2>&1
+  else
+    mount "$KIOSK_HOME" >>"$LOG_FILE" 2>&1
+  fi
+
+  log_ok "Mounted tmpfs (${TMPFS_HOME_SIZE}) on ${KIOSK_HOME}."
+}
