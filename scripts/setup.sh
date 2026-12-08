@@ -623,7 +623,9 @@ preflight() {
     local url_port
     url_port="$(extract_url_port "$HOMEPAGE_URL")"
     if [[ -n "$url_port" && "$url_port" != "80" && "$url_port" != "443" ]]; then
-      log_warn "Homepage URL uses custom TCP port ${url_port}. SELinux xguest_connect_network=on only allows http_port_t ports; if blocked, run: semanage port -a -t http_port_t -p tcp ${url_port}"
+      if [[ -z "$LOCAL_HOMEPAGE_DIR" || "$url_port" != "$LOCAL_HOMEPAGE_PORT" ]]; then
+        log_warn "Homepage URL uses custom TCP port ${url_port}. SELinux xguest_connect_network=on may require this port to be labeled http_port_t."
+      fi
     fi
   fi
 
@@ -757,6 +759,10 @@ configure_local_homepage() {
   fi
 
   log_info "Configuring restricted local HTTP server for '${LOCAL_HOMEPAGE_DIR}' on 127.0.0.1:${LOCAL_HOMEPAGE_PORT}..."
+
+  if [[ "$CONFIGURE_SELINUX" != "true" ]] && command -v getenforce >/dev/null 2>&1 && [[ "$(getenforce)" == "Enforcing" ]]; then
+    log_warn "SELinux changes were skipped. Confirm TCP port ${LOCAL_HOMEPAGE_PORT} is already labeled http_port_t before relying on xguest_u loopback access."
+  fi
 
   runuser -u "$KIOSK_USER" -- test -r "$LOCAL_HOMEPAGE_DIR" -a -x "$LOCAL_HOMEPAGE_DIR" ||
     die "Kiosk user '${KIOSK_USER}' cannot read/traverse ${LOCAL_HOMEPAGE_DIR}; adjust site directory permissions."
@@ -1135,6 +1141,49 @@ EOF
   log_ok "SDDM autologin configured (Relogin=${RELOGIN})."
 }
 
+selinux_tcp_port_type() {
+  local port="$1"
+  semanage port -l | awk -v wanted="$port" '
+    $2 == "tcp" {
+      type = $1
+      for (i = 3; i <= NF; i++) {
+        token = $i
+        gsub(/,/, "", token)
+        if (token ~ /^[0-9]+-[0-9]+$/) {
+          split(token, bounds, "-")
+          if (wanted >= bounds[1] && wanted <= bounds[2]) {
+            print type
+            exit
+          }
+        } else if (token ~ /^[0-9]+$/ && token == wanted) {
+          print type
+          exit
+        }
+      }
+    }
+  '
+}
+
+configure_local_homepage_selinux_port() {
+  [[ -n "$LOCAL_HOMEPAGE_DIR" ]] || return 0
+  [[ "$CONFIGURE_SELINUX" == "true" && "$SELINUX_NEEDS_REBOOT" != "true" ]] || return 0
+
+  command -v semanage >/dev/null 2>&1 ||
+    die "semanage is required to label local homepage TCP port ${LOCAL_HOMEPAGE_PORT}."
+
+  local current_type
+  current_type="$(selinux_tcp_port_type "$LOCAL_HOMEPAGE_PORT")"
+  if [[ "$current_type" == "http_port_t" ]]; then
+    log_info "SELinux TCP port ${LOCAL_HOMEPAGE_PORT} is already labeled http_port_t."
+  elif [[ -n "$current_type" ]]; then
+    die "Local homepage TCP port ${LOCAL_HOMEPAGE_PORT} is already assigned to SELinux type ${current_type}; choose another port rather than changing an existing service label."
+  else
+    semanage port -a -t http_port_t -p tcp "$LOCAL_HOMEPAGE_PORT" >>"$LOG_FILE" 2>&1 ||
+      die "Unable to label local homepage TCP port ${LOCAL_HOMEPAGE_PORT} as http_port_t."
+    log_ok "SELinux TCP port ${LOCAL_HOMEPAGE_PORT} labeled http_port_t."
+  fi
+}
+
 configure_selinux() {
   if [[ "$CONFIGURE_SELINUX" != "true" ]]; then
     log_warn "SELinux configuration skipped (--skip-selinux)."
@@ -1204,6 +1253,8 @@ configure_selinux() {
   if [[ ${#active_booleans[@]} -gt 0 ]]; then
     setsebool -P "${active_booleans[@]}" >>"$LOG_FILE" 2>&1
   fi
+
+  configure_local_homepage_selinux_port
 
   restorecon -RF \
     "$KIOSK_HOME" \
@@ -1553,11 +1604,11 @@ main() {
   install_packages
   configure_kiosk_user
   configure_tmpfs_home
-  configure_local_homepage
   configure_chromium_policy
   deploy_kiosk_wrapper
   configure_sddm
   configure_selinux
+  configure_local_homepage
   configure_ssh_lockdown
   configure_remote_mgmt
   configure_grub
