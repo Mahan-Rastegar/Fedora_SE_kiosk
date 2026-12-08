@@ -527,3 +527,22 @@ install_packages() {
   [[ -f "$session_desktop" ]] || die "Expected Wayland session file not found: ${session_desktop}"
   log_ok "Packages installed."
 }
+
+configure_kiosk_user() {
+  log_info "Configuring passwordless kiosk account '${KIOSK_USER}'..."
+
+  if ! id "$KIOSK_USER" &>/dev/null; then
+    useradd -m -s /bin/bash "$KIOSK_USER"
+  fi
+
+  # Passwordless local account (status NP in /etc/shadow); SSH is explicitly denied.
+  passwd -d "$KIOSK_USER" >>"$LOG_FILE" 2>&1
+  gpasswd -d "$KIOSK_USER" wheel &>/dev/null || true
+
+  KIOSK_HOME="$(getent passwd "$KIOSK_USER" | cut -d: -f6)"
+  [[ -n "$KIOSK_HOME" && -d "$KIOSK_HOME" ]] || die "Home directory missing for '${KIOSK_USER}'."
+  [[ "$KIOSK_HOME" != "/" && "$KIOSK_HOME" != "/home" ]] ||
+    die "Refusing unsafe kiosk home directory: ${KIOSK_HOME}"
+
+  log_ok "Passwordless kiosk user ready (${KIOSK_HOME})."
+}
