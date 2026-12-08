@@ -220,3 +220,59 @@ remove_fstab_tmpfs_entry() {
 
   write_file_atomic "$fstab_file" 0644 root:root <<<"$updated"
 }
+
+validate_cidr() {
+  local cidr="$1"
+  local addr prefix o1 o2 o3 o4
+
+  if [[ "$cidr" == */* ]]; then
+    addr="${cidr%/*}"
+    prefix="${cidr#*/}"
+    [[ -n "$addr" && -n "$prefix" && "$cidr" == "${addr}/${prefix}" ]] || return 1
+    [[ "$prefix" =~ ^[0-9]+$ ]] || return 1
+  else
+    addr="$cidr"
+    prefix=""
+  fi
+
+  if [[ "$addr" == *:* ]]; then
+    [[ "$addr" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
+    [[ "$addr" != *:::* ]] || return 1
+    local without_double="${addr/::/}"
+    [[ "$without_double" != *::* ]] || return 1
+    [[ ! "$addr" =~ ^:[^:] && ! "$addr" =~ [^:]:$ ]] || return 1
+
+    local IFS=':'
+    local -a groups=()
+    read -ra groups <<<"$addr"
+    local g count=0
+    for g in "${groups[@]}"; do
+      if [[ -n "$g" ]]; then
+        [[ ${#g} -le 4 ]] || return 1
+        count=$((count + 1))
+      fi
+    done
+    if [[ "$addr" == *::* ]]; then
+      [[ $count -le 7 ]] || return 1
+    else
+      [[ $count -eq 8 ]] || return 1
+    fi
+
+    if [[ -n "$prefix" ]]; then
+      ((10#$prefix >= 0 && 10#$prefix <= 128)) || return 1
+    fi
+    return 0
+  fi
+
+  [[ "$addr" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  o1="${BASH_REMATCH[1]}"
+  o2="${BASH_REMATCH[2]}"
+  o3="${BASH_REMATCH[3]}"
+  o4="${BASH_REMATCH[4]}"
+  ((10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 && 10#$o4 <= 255)) || return 1
+
+  if [[ -n "$prefix" ]]; then
+    ((10#$prefix >= 0 && 10#$prefix <= 32)) || return 1
+  fi
+  return 0
+}
