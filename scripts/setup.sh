@@ -1579,6 +1579,39 @@ _check_sshd_effective_hardening() {
   done
 }
 
+_check_selinux_http_port() {
+  [[ "$(selinux_tcp_port_type "$LOCAL_HOMEPAGE_PORT")" == "http_port_t" ]]
+}
+
+_check_local_homepage_http() {
+  python3 - "$LOCAL_HOMEPAGE_PORT" <<'PYEOF'
+import sys
+import urllib.request
+try:
+    with urllib.request.urlopen("http://127.0.0.1:%s/" % sys.argv[1], timeout=3) as response:
+        raise SystemExit(0 if response.status == 200 else 1)
+except Exception:
+    raise SystemExit(1)
+PYEOF
+}
+
+_check_local_homepage_service_unit() {
+  [[ -f "$LOCAL_HOMEPAGE_SERVICE" && -f "$LOCAL_HOMEPAGE_BIN" &&
+    "$(stat -c '%U' "$LOCAL_HOMEPAGE_SERVICE")" == "root" &&
+    "$(stat -c '%U' "$LOCAL_HOMEPAGE_BIN")" == "root" ]] || return 1
+  grep -Fxq "User=${LOCAL_HOMEPAGE_USER}" "$LOCAL_HOMEPAGE_SERVICE" &&
+    grep -Fxq "Group=$(id -gn "$LOCAL_HOMEPAGE_USER")" "$LOCAL_HOMEPAGE_SERVICE" &&
+    grep -Fxq "ProtectSystem=strict" "$LOCAL_HOMEPAGE_SERVICE" &&
+    grep -Fxq "ProtectHome=read-only" "$LOCAL_HOMEPAGE_SERVICE" &&
+    grep -Fxq "NoNewPrivileges=yes" "$LOCAL_HOMEPAGE_SERVICE" &&
+    grep -Fxq "CapabilityBoundingSet=" "$LOCAL_HOMEPAGE_SERVICE"
+}
+
+_check_local_homepage_removed() {
+  [[ ! -e "$LOCAL_HOMEPAGE_SERVICE" && ! -e "$LOCAL_HOMEPAGE_BIN" ]] &&
+    ! systemctl is-active --quiet kiosk-local-homepage.service
+}
+
 _check_selinux_mode() {
   local actual expected
   actual="$(getenforce 2>/dev/null)"
@@ -1655,7 +1688,16 @@ verify_setup() {
   fi
 
   if [[ -n "$LOCAL_HOMEPAGE_DIR" ]]; then
-    check "kiosk-local-homepage.service active" systemctl is-active kiosk-local-homepage.service
+    check "local homepage service unit is root-owned and hardened" _check_local_homepage_service_unit
+    if [[ "$SELINUX_NEEDS_REBOOT" != "true" ]]; then
+      check "kiosk-local-homepage.service active" systemctl is-active kiosk-local-homepage.service
+      check "local homepage returns HTTP 200 on loopback" _check_local_homepage_http
+      if [[ "$CONFIGURE_SELINUX" == "true" ]]; then
+        check "local homepage TCP port labeled http_port_t" _check_selinux_http_port
+      fi
+    fi
+  elif [[ "$DISABLE_LOCAL_HOMEPAGE" == "true" ]]; then
+    check "previous local homepage service removed" _check_local_homepage_removed
   fi
 
   if [[ "$CONFIGURE_GRUB" == "true" && -f /etc/default/grub ]]; then
