@@ -132,3 +132,13 @@ write_file_atomic() {
   chown "$owner" "$tmp"
   mv -f "$tmp" "$dest"
 }
+
+json_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\t'/\\t}"
+  s="${s//$'\r'/}"
+  s="${s//$'\n'/}"
+  printf '%s' "$s"
+}
