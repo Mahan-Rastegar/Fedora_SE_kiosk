@@ -1192,3 +1192,25 @@ verify_setup() {
   [[ $failures -eq 0 ]] || die "${failures} verification check(s) failed. Inspect ${LOG_FILE}."
   log_ok "All checks passed. Reboot to enter kiosk session (full log: ${LOG_FILE})."
 }
+
+# Main
+
+main() {
+  parse_args "$@"
+  preflight
+  install_packages
+  configure_kiosk_user
+  configure_tmpfs_home
+  configure_chromium_policy
+  deploy_kiosk_wrapper
+  configure_sddm
+  configure_selinux
+  configure_ssh_lockdown
+  configure_remote_mgmt
+  configure_grub
+  verify_setup
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
