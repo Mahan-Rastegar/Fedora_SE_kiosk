@@ -228,60 +228,116 @@ remove_fstab_tmpfs_entry() {
   write_file_atomic "$fstab_file" 0644 root:root <<<"$updated"
 }
 
+validate_ipv4_address() {
+  local addr="$1" octet value
+  [[ "$addr" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+  for octet in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"; do
+    value="$octet"
+    while [[ ${#value} -gt 1 && "$value" == 0* ]]; do value="${value:1}"; done
+    ((10#$value <= 255)) || return 1
+  done
+}
+
+validate_ipv6_address() {
+  local addr="$1" ipv4_tail prefix_part octet a b c d high low
+  local without_double group count=0
+  local IFS=':'
+  local -a groups=()
+
+  [[ "$addr" == *:* && "$addr" != *%* ]] || return 1
+
+  # IPv4-embedded IPv6 forms (for example ::ffff:192.0.2.1) count
+  # the IPv4 tail as two 16-bit groups.
+  if [[ "$addr" == *.* ]]; then
+    ipv4_tail="${addr##*:}"
+    validate_ipv4_address "$ipv4_tail" || return 1
+    prefix_part="${addr%:*}"
+    [[ "$prefix_part" != "$addr" ]] || return 1
+    IFS=. read -r a b c d <<<"$ipv4_tail"
+    a=$((10#$a)); b=$((10#$b)); c=$((10#$c)); d=$((10#$d))
+    high=$((a * 256 + b))
+    low=$((c * 256 + d))
+    printf -v high '%x' "$high"
+    printf -v low '%x' "$low"
+    addr="${prefix_part}:${high}:${low}"
+  fi
+
+  [[ "$addr" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
+  [[ "$addr" != *:::* ]] || return 1
+  without_double="${addr/::/}"
+  [[ "$without_double" != *::* ]] || return 1
+  [[ ! "$addr" =~ ^:[^:] && ! "$addr" =~ [^:]:$ ]] || return 1
+
+  read -ra groups <<<"$addr"
+  for group in "${groups[@]}"; do
+    if [[ -n "$group" ]]; then
+      [[ ${#group} -le 4 ]] || return 1
+      count=$((count + 1))
+    fi
+  done
+  if [[ "$addr" == *::* ]]; then
+    # Compression must replace at least one of the eight groups.
+    [[ $count -le 7 ]] || return 1
+  else
+    [[ $count -eq 8 ]] || return 1
+  fi
+}
+
 validate_cidr() {
-  local cidr="$1"
-  local addr prefix o1 o2 o3 o4
+  local cidr="$1" addr prefix="" prefix_value
 
   if [[ "$cidr" == */* ]]; then
     addr="${cidr%/*}"
     prefix="${cidr#*/}"
     [[ -n "$addr" && -n "$prefix" && "$cidr" == "${addr}/${prefix}" ]] || return 1
-    [[ "$prefix" =~ ^[0-9]+$ ]] || return 1
+    [[ "$prefix" =~ ^[0-9]+$ && ${#prefix} -le 3 ]] || return 1
   else
     addr="$cidr"
-    prefix=""
   fi
 
   if [[ "$addr" == *:* ]]; then
-    [[ "$addr" =~ ^[0-9A-Fa-f:]+$ ]] || return 1
-    [[ "$addr" != *:::* ]] || return 1
-    local without_double="${addr/::/}"
-    [[ "$without_double" != *::* ]] || return 1
-    [[ ! "$addr" =~ ^:[^:] && ! "$addr" =~ [^:]:$ ]] || return 1
-
-    local IFS=':'
-    local -a groups=()
-    read -ra groups <<<"$addr"
-    local g count=0
-    for g in "${groups[@]}"; do
-      if [[ -n "$g" ]]; then
-        [[ ${#g} -le 4 ]] || return 1
-        count=$((count + 1))
-      fi
-    done
-    if [[ "$addr" == *::* ]]; then
-      [[ $count -le 7 ]] || return 1
-    else
-      [[ $count -eq 8 ]] || return 1
-    fi
-
+    validate_ipv6_address "$addr" || return 1
     if [[ -n "$prefix" ]]; then
-      ((10#$prefix >= 0 && 10#$prefix <= 128)) || return 1
+      prefix_value="$prefix"
+      while [[ ${#prefix_value} -gt 1 && "$prefix_value" == 0* ]]; do prefix_value="${prefix_value:1}"; done
+      ((10#$prefix_value <= 128)) || return 1
     fi
     return 0
   fi
 
-  [[ "$addr" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
-  o1="${BASH_REMATCH[1]}"
-  o2="${BASH_REMATCH[2]}"
-  o3="${BASH_REMATCH[3]}"
-  o4="${BASH_REMATCH[4]}"
-  ((10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 && 10#$o4 <= 255)) || return 1
-
+  validate_ipv4_address "$addr" || return 1
   if [[ -n "$prefix" ]]; then
-    ((10#$prefix >= 0 && 10#$prefix <= 32)) || return 1
+    [[ ${#prefix} -le 3 ]] || return 1
+    prefix_value="$prefix"
+    while [[ ${#prefix_value} -gt 1 && "$prefix_value" == 0* ]]; do prefix_value="${prefix_value:1}"; done
+    ((10#$prefix_value <= 32)) || return 1
   fi
   return 0
+}
+
+validate_regular_login_account() {
+  local username="$1" role="$2" entry uid shell uid_min
+  if ! entry="$(getent passwd "$username")"; then
+    return 0
+  fi
+
+  uid="$(cut -d: -f3 <<<"$entry")"
+  shell="$(cut -d: -f7 <<<"$entry")"
+  [[ "$uid" =~ ^[0-9]+$ ]] || die "Unable to determine UID for ${role} account '${username}'."
+  while [[ ${#uid} -gt 1 && "$uid" == 0* ]]; do uid="${uid:1}"; done
+  [[ "$uid" != "0" ]] || die "${role} account '${username}' resolves to UID 0; privileged accounts cannot be used."
+
+  uid_min="$(awk '$1 == "UID_MIN" && $2 ~ /^[0-9]+$/ { print $2; exit }' /etc/login.defs 2>/dev/null || true)"
+  uid_min="${uid_min:-1000}"
+  while [[ ${#uid_min} -gt 1 && "$uid_min" == 0* ]]; do uid_min="${uid_min:1}"; done
+  ((10#$uid >= 10#$uid_min)) ||
+    die "${role} account '${username}' is a system account (UID ${uid}); use a regular login account."
+
+  case "$shell" in
+    */nologin|*/false)
+      die "${role} account '${username}' has a non-login shell (${shell})."
+      ;;
+  esac
 }
 
 extract_url_port() {
@@ -438,7 +494,15 @@ preflight() {
   LOG_READY="true"
 
   if [[ -n "$LOCAL_HOMEPAGE_DIR" ]]; then
-    [[ "$LOCAL_HOMEPAGE_PORT" =~ ^[0-9]+$ && "$LOCAL_HOMEPAGE_PORT" -ge 1024 && "$LOCAL_HOMEPAGE_PORT" -le 65535 ]] ||
+    [[ "$LOCAL_HOMEPAGE_PORT" =~ ^[0-9]+$ ]] ||
+      die "Invalid --local-homepage-port '${LOCAL_HOMEPAGE_PORT}' (expected integer 1024-65535)."
+    # Strip leading zeroes before arithmetic so values such as 08765 are
+    # interpreted as decimal rather than as invalid octal literals.
+    while [[ ${#LOCAL_HOMEPAGE_PORT} -gt 1 && "$LOCAL_HOMEPAGE_PORT" == 0* ]]; do
+      LOCAL_HOMEPAGE_PORT="${LOCAL_HOMEPAGE_PORT:1}"
+    done
+    [[ ${#LOCAL_HOMEPAGE_PORT} -le 5 ]] &&
+      ((LOCAL_HOMEPAGE_PORT >= 1024 && LOCAL_HOMEPAGE_PORT <= 65535)) ||
       die "Invalid --local-homepage-port '${LOCAL_HOMEPAGE_PORT}' (expected integer 1024-65535)."
     [[ -d "$LOCAL_HOMEPAGE_DIR" ]] ||
       die "Local homepage directory does not exist: ${LOCAL_HOMEPAGE_DIR}"
@@ -463,6 +527,8 @@ preflight() {
 
   [[ "$KIOSK_USER" != "$MGMT_USER" ]] ||
     die "--user and --mgmt-user must be distinct accounts."
+  validate_regular_login_account "$KIOSK_USER" "Kiosk"
+  validate_regular_login_account "$MGMT_USER" "Management"
 
   [[ "$IDLE_TIMEOUT_SEC" =~ ^[0-9]+$ && "$IDLE_TIMEOUT_SEC" -ge 30 ]] ||
     die "--idle must be an integer >= 30 (got: ${IDLE_TIMEOUT_SEC})"
@@ -498,6 +564,9 @@ preflight() {
       die "Invalid --allow-ssh-user name: ${extra_u}"
     [[ "$extra_u" != "$KIOSK_USER" ]] ||
       die "--allow-ssh-user cannot include the passwordless kiosk user '${KIOSK_USER}'."
+    [[ "$extra_u" != "root" ]] ||
+      die "--allow-ssh-user cannot include root because PermitRootLogin is disabled."
+    validate_regular_login_account "$extra_u" "Additional SSH"
   done
 
   if [[ -n "$MGMT_CIDR" ]]; then
