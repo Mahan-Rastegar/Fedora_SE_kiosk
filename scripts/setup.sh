@@ -304,3 +304,187 @@ extract_url_origin() {
     printf '%s' "$url"
   fi
 }
+
+# Argument Parsing & Validation
+
+parse_args() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+    --url)
+      [[ $# -ge 2 ]] || die "--url requires a value"
+      HOMEPAGE_URL="$2"
+      shift 2
+      ;;
+    --user)
+      [[ $# -ge 2 ]] || die "--user requires a value"
+      KIOSK_USER="$2"
+      shift 2
+      ;;
+    --idle)
+      [[ $# -ge 2 ]] || die "--idle requires a value"
+      IDLE_TIMEOUT_SEC="$2"
+      shift 2
+      ;;
+    --ozone-platform)
+      [[ $# -ge 2 ]] || die "--ozone-platform requires a value"
+      OZONE_PLATFORM="$2"
+      shift 2
+      ;;
+    --kiosk-mode)
+      KIOSK_MODE="true"
+      shift
+      ;;
+    --restrict-urls)
+      RESTRICT_URLS="true"
+      shift
+      ;;
+    --allow-url)
+      [[ $# -ge 2 ]] || die "--allow-url requires a value"
+      RESTRICT_URLS="true"
+      ALLOW_URLS+=("$2")
+      shift 2
+      ;;
+    --relogin)
+      RELOGIN="true"
+      shift
+      ;;
+    --no-relogin)
+      RELOGIN="false"
+      shift
+      ;;
+    --tmpfs-size)
+      [[ $# -ge 2 ]] || die "--tmpfs-size requires a value"
+      TMPFS_HOME_SIZE="$2"
+      shift 2
+      ;;
+    --skip-tmpfs-home)
+      CONFIGURE_TMPFS_HOME="false"
+      shift
+      ;;
+    --selinux-mode)
+      [[ $# -ge 2 ]] || die "--selinux-mode requires a value"
+      SELINUX_MODE="$2"
+      shift 2
+      ;;
+    --skip-selinux)
+      CONFIGURE_SELINUX="false"
+      shift
+      ;;
+    --skip-grub)
+      CONFIGURE_GRUB="false"
+      shift
+      ;;
+    --mgmt-user)
+      [[ $# -ge 2 ]] || die "--mgmt-user requires a value"
+      MGMT_USER="$2"
+      shift 2
+      ;;
+    --mgmt-pubkey)
+      [[ $# -ge 2 ]] || die "--mgmt-pubkey requires a value"
+      MGMT_PUBKEY="$2"
+      shift 2
+      ;;
+    --mgmt-cidr)
+      [[ $# -ge 2 ]] || die "--mgmt-cidr requires a value"
+      MGMT_CIDR="$2"
+      shift 2
+      ;;
+    --log-file)
+      [[ $# -ge 2 ]] || die "--log-file requires a value"
+      LOG_FILE="$2"
+      shift 2
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    *)
+      log_err "Unknown option: $1"
+      usage >&2
+      exit 2
+      ;;
+    esac
+  done
+}
+
+preflight() {
+  [[ $EUID -eq 0 ]] || die "Must be run as root."
+
+  mkdir -p "$(dirname "$LOG_FILE")"
+  touch "$LOG_FILE"
+  chmod 0640 "$LOG_FILE"
+  LOG_READY="true"
+
+  if [[ -z "$HOMEPAGE_URL" ]]; then
+    usage >&2
+    die "Missing required --url argument."
+  fi
+
+  [[ "$HOMEPAGE_URL" =~ ^(https?|file):// ]] ||
+    die "URL must start with http://, https://, or file:// (got: ${HOMEPAGE_URL})"
+
+  [[ "$KIOSK_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] ||
+    die "Invalid --user name: ${KIOSK_USER}"
+
+  [[ "$MGMT_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] ||
+    die "Invalid --mgmt-user name: ${MGMT_USER}"
+
+  [[ "$KIOSK_USER" != "$MGMT_USER" ]] ||
+    die "--user and --mgmt-user must be distinct accounts."
+
+  [[ "$IDLE_TIMEOUT_SEC" =~ ^[0-9]+$ && "$IDLE_TIMEOUT_SEC" -ge 30 ]] ||
+    die "--idle must be an integer >= 30 (got: ${IDLE_TIMEOUT_SEC})"
+
+  case "$OZONE_PLATFORM" in
+  wayland | x11 | auto) ;;
+  *) die "Invalid --ozone-platform '${OZONE_PLATFORM}' (expected: wayland, x11, or auto)." ;;
+  esac
+
+  case "$SELINUX_MODE" in
+  enforcing | permissive) ;;
+  *) die "Invalid --selinux-mode '${SELINUX_MODE}' (expected: enforcing or permissive)." ;;
+  esac
+
+  [[ "$TMPFS_HOME_SIZE" =~ ^[1-9][0-9]*[KkMmGg%]?$ ]] ||
+    die "Invalid --tmpfs-size value: ${TMPFS_HOME_SIZE} (expected e.g. 512M, 1G, 25%)"
+
+  if [[ -n "$MGMT_CIDR" && -z "$MGMT_PUBKEY" ]]; then
+    die "--mgmt-cidr requires --mgmt-pubkey so SSH management is explicitly configured."
+  fi
+
+  if [[ -n "$MGMT_CIDR" ]]; then
+    validate_cidr "$MGMT_CIDR" ||
+      die "Invalid --mgmt-cidr value: ${MGMT_CIDR} (expected IPv4/IPv6 address or CIDR)"
+  fi
+
+  if [[ -n "$MGMT_PUBKEY" ]]; then
+    if [[ -f "$MGMT_PUBKEY" ]]; then
+      MGMT_PUBKEY="$(tr -d '\r\n' <"$MGMT_PUBKEY")"
+    fi
+    [[ "$MGMT_PUBKEY" =~ ^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)[[:space:]]+[A-Za-z0-9+/=]+ ]] ||
+      die "Invalid SSH public key supplied to --mgmt-pubkey."
+  fi
+
+  if [[ -f /etc/os-release ]]; then
+    source /etc/os-release
+    if [[ "${ID:-}" != "fedora" ]]; then
+      log_warn "Detected '${PRETTY_NAME:-unknown}'; script is designed for Fedora Linux for now ;)."
+    else
+      log_info "Target OS: ${PRETTY_NAME}"
+    fi
+  fi
+
+  if [[ "$KIOSK_USER" == "xguest" ]] && rpm -q xguest &>/dev/null; then
+    log_warn "xguest RPM is installed and --user=xguest; its pam_namespace hooks may conflict with this script. Prefer a dedicated user (e.g. --user kiosk) mapped to xguest_u."
+  fi
+
+  if [[ "$CONFIGURE_SELINUX" == "true" ]]; then
+    local url_port
+    url_port="$(extract_url_port "$HOMEPAGE_URL")"
+    if [[ -n "$url_port" && "$url_port" != "80" && "$url_port" != "443" ]]; then
+      log_warn "Homepage URL uses custom TCP port ${url_port}. SELinux xguest_connect_network=on only allows http_port_t ports; if blocked, run: semanage port -a -t http_port_t -p tcp ${url_port}"
+    fi
+  fi
+
+  log_info "Config: user=${KIOSK_USER} idle=${IDLE_TIMEOUT_SEC}s ozone=${OZONE_PLATFORM} kiosk_mode=${KIOSK_MODE} restrict_urls=${RESTRICT_URLS} relogin=${RELOGIN} tmpfs_home=${CONFIGURE_TMPFS_HOME}(${TMPFS_HOME_SIZE}) selinux=${CONFIGURE_SELINUX}(${SELINUX_MODE}) grub=${CONFIGURE_GRUB} mgmt=$([[ -n "$MGMT_PUBKEY" ]] && echo "$MGMT_USER" || echo disabled)"
+}
