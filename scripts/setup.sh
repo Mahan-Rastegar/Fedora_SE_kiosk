@@ -179,3 +179,30 @@ backup_once() {
     log_info "Backed up ${file} -> ${bak}"
   fi
 }
+
+upsert_fstab_entry() {
+  local fstab_file="$1"
+  local mountpoint="$2"
+  local entry="$3"
+  local updated
+
+  updated="$(awk -v mp="$mountpoint" -v line="$entry" '
+    BEGIN { replaced = 0 }
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { print; next }
+    $2 == mp {
+      if (!replaced) {
+        print line
+        replaced = 1
+      }
+      next
+    }
+    { print }
+    END {
+      if (!replaced) {
+        print line
+      }
+    }
+  ' "$fstab_file")"
+
+  write_file_atomic "$fstab_file" 0644 root:root <<<"$updated"
+}
