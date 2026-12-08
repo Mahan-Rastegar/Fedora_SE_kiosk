@@ -11,6 +11,7 @@ LOCAL_HOMEPAGE_DIR=""
 LOCAL_HOMEPAGE_PORT="8765"
 LOCAL_HOMEPAGE_SERVICE="/etc/systemd/system/kiosk-local-homepage.service"
 LOCAL_HOMEPAGE_BIN="/usr/local/libexec/kiosk-local-homepage.py"
+LOCAL_HOMEPAGE_USER="kiosk-web"
 DISABLE_LOCAL_HOMEPAGE="false"
 IDLE_TIMEOUT_SEC="300"
 RELOGIN="true"
@@ -514,6 +515,23 @@ preflight() {
     [[ -d "$LOCAL_HOMEPAGE_DIR" ]] ||
       die "Local homepage directory does not exist: ${LOCAL_HOMEPAGE_DIR}"
     LOCAL_HOMEPAGE_DIR="$(realpath -e -- "$LOCAL_HOMEPAGE_DIR")"
+    case "$LOCAL_HOMEPAGE_DIR" in
+      /|/etc|/usr|/root|/boot|/dev|/proc|/sys|/run|/var|/home)
+        die "Refusing broad/system directory as local homepage root: ${LOCAL_HOMEPAGE_DIR}. Use a dedicated directory such as /opt/kiosk-site."
+        ;;
+    esac
+    [[ -f "${LOCAL_HOMEPAGE_DIR}/index.html" || -f "${LOCAL_HOMEPAGE_DIR}/index.htm" ]] ||
+      die "Local homepage directory must contain index.html or index.htm: ${LOCAL_HOMEPAGE_DIR}"
+    local homepage_index_target
+    for homepage_index_target in "${LOCAL_HOMEPAGE_DIR}/index.html" "${LOCAL_HOMEPAGE_DIR}/index.htm"; do
+      if [[ -f "$homepage_index_target" ]]; then
+        homepage_index_target="$(realpath -e -- "$homepage_index_target")"
+        case "$homepage_index_target" in
+          "${LOCAL_HOMEPAGE_DIR}/"*) ;;
+          *) die "Homepage index file resolves outside the configured directory: ${homepage_index_target}" ;;
+        esac
+      fi
+    done
     local kiosk_home_guess
     if getent passwd "$KIOSK_USER" >/dev/null; then
       kiosk_home_guess="$(getent passwd "$KIOSK_USER" | cut -d: -f6)"
@@ -551,6 +569,10 @@ preflight() {
 
   [[ "$KIOSK_USER" != "$MGMT_USER" ]] ||
     die "--user and --mgmt-user must be distinct accounts."
+  if [[ -n "$LOCAL_HOMEPAGE_DIR" ]]; then
+    [[ "$KIOSK_USER" != "$LOCAL_HOMEPAGE_USER" && "$MGMT_USER" != "$LOCAL_HOMEPAGE_USER" ]] ||
+      die "Kiosk and management accounts must be distinct from the local homepage service account '${LOCAL_HOMEPAGE_USER}'."
+  fi
   validate_regular_login_account "$KIOSK_USER" "Kiosk"
   validate_regular_login_account "$MGMT_USER" "Management"
 
@@ -695,6 +717,15 @@ configure_kiosk_user() {
   [[ -n "$KIOSK_HOME" && -d "$KIOSK_HOME" ]] || die "Home directory missing for '${KIOSK_USER}'."
   [[ "$KIOSK_HOME" != "/" && "$KIOSK_HOME" != "/home" ]] ||
     die "Refusing unsafe kiosk home directory: ${KIOSK_HOME}"
+  if [[ -n "$LOCAL_HOMEPAGE_DIR" ]]; then
+    local kiosk_home_real
+    kiosk_home_real="$(realpath -m -- "$KIOSK_HOME")"
+    case "${LOCAL_HOMEPAGE_DIR}/" in
+      "${kiosk_home_real}/"*)
+        die "Local homepage directory must be outside the kiosk home (${kiosk_home_real}) because that home may be mounted as tmpfs."
+        ;;
+    esac
+  fi
 
   log_ok "Passwordless kiosk user ready (${KIOSK_HOME})."
 }
@@ -764,8 +795,25 @@ configure_local_homepage() {
     log_warn "SELinux changes were skipped. Confirm TCP port ${LOCAL_HOMEPAGE_PORT} is already labeled http_port_t before relying on xguest_u loopback access."
   fi
 
-  runuser -u "$KIOSK_USER" -- test -r "$LOCAL_HOMEPAGE_DIR" -a -x "$LOCAL_HOMEPAGE_DIR" ||
-    die "Kiosk user '${KIOSK_USER}' cannot read/traverse ${LOCAL_HOMEPAGE_DIR}; adjust site directory permissions."
+  if ! id "$LOCAL_HOMEPAGE_USER" &>/dev/null; then
+    useradd --system --user-group --no-create-home --home-dir /nonexistent \
+      --shell /sbin/nologin "$LOCAL_HOMEPAGE_USER"
+  else
+    local web_uid web_shell web_uid_min
+    web_uid="$(id -u "$LOCAL_HOMEPAGE_USER")"
+    web_shell="$(getent passwd "$LOCAL_HOMEPAGE_USER" | cut -d: -f7)"
+    web_uid_min="$(awk '$1 == "UID_MIN" && $2 ~ /^[0-9]+$/ { print $2; exit }' /etc/login.defs 2>/dev/null || true)"
+    web_uid_min="${web_uid_min:-1000}"
+    [[ "$web_uid" =~ ^[0-9]+$ ]] && ((web_uid > 0 && web_uid < web_uid_min)) ||
+      die "Existing ${LOCAL_HOMEPAGE_USER} account is not a system account."
+    case "$web_shell" in */nologin|*/false) ;; *) die "Existing ${LOCAL_HOMEPAGE_USER} account must have a non-login shell." ;; esac
+  fi
+
+  runuser -u "$LOCAL_HOMEPAGE_USER" -- test -r "$LOCAL_HOMEPAGE_DIR" -a -x "$LOCAL_HOMEPAGE_DIR" ||
+    die "Local homepage service account '${LOCAL_HOMEPAGE_USER}' cannot read/traverse ${LOCAL_HOMEPAGE_DIR}; make the site readable by this unprivileged account."
+  runuser -u "$LOCAL_HOMEPAGE_USER" -- test -r "${LOCAL_HOMEPAGE_DIR}/index.html" 2>/dev/null ||
+    runuser -u "$LOCAL_HOMEPAGE_USER" -- test -r "${LOCAL_HOMEPAGE_DIR}/index.htm" 2>/dev/null ||
+    die "Neither index.html nor index.htm is readable by ${LOCAL_HOMEPAGE_USER}."
 
   local homepage_dir_python
   homepage_dir_python="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$LOCAL_HOMEPAGE_DIR")"
@@ -863,8 +911,8 @@ After=local-fs.target
 
 [Service]
 Type=simple
-User=${KIOSK_USER}
-Group=$(id -gn "$KIOSK_USER")
+User=${LOCAL_HOMEPAGE_USER}
+Group=$(id -gn "$LOCAL_HOMEPAGE_USER")
 WorkingDirectory=/
 Environment=PYTHONDONTWRITEBYTECODE=1
 ExecStart=/usr/bin/python3 ${LOCAL_HOMEPAGE_BIN}
