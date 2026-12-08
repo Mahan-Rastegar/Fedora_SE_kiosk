@@ -838,7 +838,7 @@ class SafeHomepageHandler(http.server.BaseHTTPRequestHandler):
             path = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path, errors="strict")
         except (UnicodeDecodeError, ValueError):
             raise PermissionError
-        if "\x00" in path or "\\" in path:
+        if "\x00" in path or chr(92) in path:
             raise PermissionError
         parts = [part for part in path.split("/") if part not in ("", ".")]
         if any(part == ".." or part.startswith(".") for part in parts):
