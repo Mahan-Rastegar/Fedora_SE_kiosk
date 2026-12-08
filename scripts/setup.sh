@@ -515,11 +515,17 @@ preflight() {
     [[ -d "$LOCAL_HOMEPAGE_DIR" ]] ||
       die "Local homepage directory does not exist: ${LOCAL_HOMEPAGE_DIR}"
     LOCAL_HOMEPAGE_DIR="$(realpath -e -- "$LOCAL_HOMEPAGE_DIR")"
-    case "$LOCAL_HOMEPAGE_DIR" in
-      /|/etc|/usr|/root|/boot|/dev|/proc|/sys|/run|/var|/home)
-        die "Refusing broad/system directory as local homepage root: ${LOCAL_HOMEPAGE_DIR}. Use a dedicated directory such as /opt/kiosk-site."
+    case "${LOCAL_HOMEPAGE_DIR}/" in
+      /etc/*|/usr/*|/root/*|/boot/*|/dev/*|/proc/*|/sys/*|/run/*|/home/*|/tmp/*|/var/tmp/*)
+        die "Refusing a system, user-home, or temporary directory as local homepage root: ${LOCAL_HOMEPAGE_DIR}. Use a dedicated directory such as /opt/kiosk-site or /var/www/kiosk."
+        ;;
+      /var/*)
+        [[ "$LOCAL_HOMEPAGE_DIR" == "/var/www" || "$LOCAL_HOMEPAGE_DIR" == /var/www/* ]] ||
+          die "Local homepage directories under /var must be beneath /var/www; use /opt/kiosk-site otherwise."
         ;;
     esac
+    [[ "$LOCAL_HOMEPAGE_DIR" != "/" && "$LOCAL_HOMEPAGE_DIR" != "/etc" && "$LOCAL_HOMEPAGE_DIR" != "/usr" && "$LOCAL_HOMEPAGE_DIR" != "/root" && "$LOCAL_HOMEPAGE_DIR" != "/boot" && "$LOCAL_HOMEPAGE_DIR" != "/dev" && "$LOCAL_HOMEPAGE_DIR" != "/proc" && "$LOCAL_HOMEPAGE_DIR" != "/sys" && "$LOCAL_HOMEPAGE_DIR" != "/run" && "$LOCAL_HOMEPAGE_DIR" != "/home" && "$LOCAL_HOMEPAGE_DIR" != "/tmp" && "$LOCAL_HOMEPAGE_DIR" != "/var" ]] ||
+      die "Refusing broad/system directory as local homepage root: ${LOCAL_HOMEPAGE_DIR}. Use a dedicated directory such as /opt/kiosk-site."
     [[ -f "${LOCAL_HOMEPAGE_DIR}/index.html" || -f "${LOCAL_HOMEPAGE_DIR}/index.htm" ]] ||
       die "Local homepage directory must contain index.html or index.htm: ${LOCAL_HOMEPAGE_DIR}"
     local homepage_index_target
@@ -815,19 +821,21 @@ configure_local_homepage() {
     runuser -u "$LOCAL_HOMEPAGE_USER" -- test -r "${LOCAL_HOMEPAGE_DIR}/index.htm" 2>/dev/null ||
     die "Neither index.html nor index.htm is readable by ${LOCAL_HOMEPAGE_USER}."
 
-  local homepage_dir_python
-  homepage_dir_python="$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$LOCAL_HOMEPAGE_DIR")"
+  local homepage_dir_b64
+  homepage_dir_b64="$(python3 -c 'import base64,os,sys; print(base64.b64encode(os.fsencode(sys.argv[1])).decode("ascii"))' "$LOCAL_HOMEPAGE_DIR")"
 
   write_file_atomic "$LOCAL_HOMEPAGE_BIN" 0755 root:root <<PYEOF
 #!/usr/bin/python3
 """Read-only, loopback-only static file server for the kiosk homepage."""
+import base64
 import http.server
 import mimetypes
+import os
 import pathlib
 import shutil
 import urllib.parse
 
-ROOT = pathlib.Path(${homepage_dir_python}).resolve(strict=True)
+ROOT = pathlib.Path(os.fsdecode(base64.b64decode("${homepage_dir_b64}"))).resolve(strict=True)
 PORT = ${LOCAL_HOMEPAGE_PORT}
 
 class SafeHomepageHandler(http.server.BaseHTTPRequestHandler):
@@ -942,8 +950,7 @@ EOF
 
   systemctl daemon-reload >>"$LOG_FILE" 2>&1
   if [[ "$SELINUX_NEEDS_REBOOT" == "true" ]]; then
-    systemctl enable kiosk-local-homepage.service >>"$LOG_FILE" 2>&1
-    log_warn "Local homepage service enabled for next boot; SELinux relabel/reboot is required before starting it."
+    log_warn "Local homepage unit prepared but not enabled or started. Reboot for SELinux relabel, then re-run setup.sh to label the TCP port and enable the service."
   else
     systemctl enable --now kiosk-local-homepage.service >>"$LOG_FILE" 2>&1
     python3 - "$LOCAL_HOMEPAGE_PORT" <<'PYEOF'
