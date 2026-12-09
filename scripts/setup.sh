@@ -14,8 +14,8 @@ LOCAL_HOMEPAGE_BIN="/usr/local/libexec/kiosk-local-homepage.py"
 LOCAL_HOMEPAGE_USER="kiosk-web"
 DISABLE_LOCAL_HOMEPAGE="false"
 IDLE_TIMEOUT_SEC="300"
-RELOGIN="true"
-OZONE_PLATFORM="wayland"
+RELOGIN="false"
+OZONE_PLATFORM="x11"
 KIOSK_MODE="false"
 RESTRICT_URLS="false"
 ADOPT_EXISTING_USER="false"
@@ -95,12 +95,12 @@ Kiosk Options:
   --adopt-existing-user           Allow --user to be an existing account that has a password
                                   (its password is removed; never use a personal account)
   --idle <seconds>                Idle timeout before session wipe (default: 300, min: 30)
-  --ozone-platform <mode>         Chromium backend: wayland, x11, or auto (default: wayland)
+  --ozone-platform <mode>         Chromium backend: wayland, x11, or auto (default: x11)
   --kiosk-mode                    Launch Chromium with --kiosk (chromeless fullscreen)
   --restrict-urls                 Block all URLs ("*") except homepage origin & --allow-url entries
   --allow-url <pattern>           Additional Chromium URLAllowlist pattern (repeatable; implies --restrict-urls)
-  --relogin                       Enable SDDM Relogin=true (default)
-  --no-relogin                    Disable SDDM Relogin (Relogin=false)
+  --relogin                       Enable SDDM Relogin=true (restarts the session on logout)
+  --no-relogin                    Disable SDDM Relogin (Relogin=false; default)
   --tmpfs-size <size>             tmpfs size for kiosk $HOME (default: 512M)
   --skip-tmpfs-home               Keep kiosk $HOME on disk (removes prior tmpfs fstab entry)
   --selinux-mode <mode>           SELinux mode: enforcing or permissive (default: enforcing)

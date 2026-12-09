@@ -14,8 +14,8 @@ LOCAL_HOMEPAGE_SERVICE="/etc/systemd/system/kiosk-local-homepage.service"
 LOCAL_HOMEPAGE_HELPER="/usr/local/libexec/kiosk-local-homepage-server"
 LOCAL_HOMEPAGE_PYTHON="/usr/local/libexec/kiosk-local-homepage-server.py"
 IDLE_TIMEOUT_SEC="300"
-RELOGIN="true"
-OZONE_PLATFORM="wayland"
+RELOGIN="false"
+OZONE_PLATFORM="x11"
 KIOSK_MODE="false"
 RESTRICT_URLS="false"
 ALLOW_URLS=()
@@ -99,12 +99,12 @@ Homepage Options (provide --url, --local-homepage-dir, or both):
 Kiosk Options:
   --user <name>                   Kiosk username (default: kiosk)
   --idle <seconds>                Idle timeout before session wipe (default: 300, min: 30)
-  --ozone-platform <mode>         Chromium backend: wayland, x11, or auto (default: wayland)
+  --ozone-platform <mode>         Chromium backend: wayland, x11, or auto (default: x11)
   --kiosk-mode                    Launch Chromium with --kiosk (chromeless fullscreen)
   --restrict-urls                 Block all URLs ("*") except homepage origin & --allow-url entries
   --allow-url <pattern>           Additional Chromium URLAllowlist pattern (repeatable; implies --restrict-urls)
-  --relogin                       Enable SDDM Relogin=true (default)
-  --no-relogin                    Disable SDDM Relogin (Relogin=false)
+  --relogin                       Enable SDDM Relogin=true (restarts the session on logout)
+  --no-relogin                    Disable SDDM Relogin (Relogin=false; default)
   --tmpfs-size <size>             tmpfs size for kiosk $HOME (default: 512M)
   --skip-tmpfs-home               Keep kiosk $HOME on disk (removes prior tmpfs fstab entry)
   --selinux-mode <mode>           SELinux mode: enforcing or permissive (default: enforcing)
