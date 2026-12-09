@@ -6,6 +6,7 @@ umask 022
 # Defaults (aligned with setup.sh)
 
 KIOSK_USER="kiosk"
+ADOPT_EXISTING_USER="false"
 HOMEPAGE_URL=""
 LOCAL_HOMEPAGE_DIR=""
 LOCAL_HOMEPAGE_PORT="8765"
@@ -117,6 +118,7 @@ Remote Management Options (Ansible / Semaphore UI):
   --allow-ssh-user <name>         Additional SSH username to include in AllowUsers (repeatable)
 
 Repair Options:
+  --adopt-existing-user           Allow --user to be an existing account that has a password
   --reinstall-packages            Reinstall/verify required packages via dnf
   --dry-run                       Log intended actions without modifying system files or services
   --log-file <path>               Log file path (default: /var/log/fedora-kiosk-repair.log)
@@ -314,6 +316,37 @@ validate_cidr() {
   return 0
 }
 
+validate_regular_login_account() {
+  local username="$1" role="$2" entry uid shell uid_min
+  if ! entry="$(getent passwd "$username")"; then
+    return 0
+  fi
+
+  uid="$(cut -d: -f3 <<<"$entry")"
+  shell="$(cut -d: -f7 <<<"$entry")"
+  [[ "$uid" =~ ^[0-9]+$ ]] || die "Unable to determine UID for ${role} account '${username}'."
+  while [[ ${#uid} -gt 1 && "$uid" == 0* ]]; do uid="${uid:1}"; done
+  [[ "$uid" != "0" ]] || die "${role} account '${username}' resolves to UID 0; privileged accounts cannot be used."
+
+  uid_min="$(awk '$1 == "UID_MIN" && $2 ~ /^[0-9]+$/ { print $2; exit }' /etc/login.defs 2>/dev/null || true)"
+  uid_min="${uid_min:-1000}"
+  while [[ ${#uid_min} -gt 1 && "$uid_min" == 0* ]]; do uid_min="${uid_min:1}"; done
+  ((10#$uid >= 10#$uid_min)) ||
+    die "${role} account '${username}' is a system account (UID ${uid}); use a regular login account."
+
+  case "$shell" in
+    */nologin|*/false)
+      die "${role} account '${username}' has a non-login shell (${shell})."
+      ;;
+  esac
+}
+
+account_has_password() {
+  local status
+  status="$(passwd -S "$1" 2>/dev/null | awk '{ print $2; exit }')"
+  [[ "$status" == "PS" ]]
+}
+
 extract_url_origin() {
   local url="$1"
   if [[ "$url" =~ ^(https?://[^/?#]+) ]]; then
@@ -422,6 +455,10 @@ parse_args() {
       EXTRA_SSH_USERS+=("$2")
       shift 2
       ;;
+    --adopt-existing-user)
+      ADOPT_EXISTING_USER="true"
+      shift
+      ;;
     --reinstall-packages)
       REPAIR_PACKAGES="true"
       shift
@@ -515,6 +552,13 @@ preflight() {
 
   [[ "$MGMT_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]] ||
     die "Invalid --mgmt-user name: ${MGMT_USER}"
+
+  validate_regular_login_account "$KIOSK_USER" "Kiosk"
+  [[ -z "${SUDO_USER:-}" || "$KIOSK_USER" != "$SUDO_USER" ]] ||
+    die "--user cannot be the invoking sudo user ('${SUDO_USER}'); its password would be removed."
+  if [[ "$ADOPT_EXISTING_USER" != "true" ]] && account_has_password "$KIOSK_USER"; then
+    die "Account '${KIOSK_USER}' has a password. Repair would delete it and remove the account from wheel. Pass --adopt-existing-user only for an account dedicated to the kiosk."
+  fi
 
   [[ "$KIOSK_USER" != "$MGMT_USER" ]] ||
     die "--user and --mgmt-user must be distinct accounts."

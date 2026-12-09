@@ -18,6 +18,7 @@ RELOGIN="true"
 OZONE_PLATFORM="wayland"
 KIOSK_MODE="false"
 RESTRICT_URLS="false"
+ADOPT_EXISTING_USER="false"
 ALLOW_URLS=()
 CONFIGURE_TMPFS_HOME="true"
 TMPFS_HOME_SIZE="512M"
@@ -91,6 +92,8 @@ Homepage Options (provide --url, --local-homepage-dir, or both):
 
 Kiosk Options:
   --user <name>                   Kiosk username (default: kiosk)
+  --adopt-existing-user           Allow --user to be an existing account that has a password
+                                  (its password is removed; never use a personal account)
   --idle <seconds>                Idle timeout before session wipe (default: 300, min: 30)
   --ozone-platform <mode>         Chromium backend: wayland, x11, or auto (default: wayland)
   --kiosk-mode                    Launch Chromium with --kiosk (chromeless fullscreen)
@@ -346,6 +349,12 @@ validate_regular_login_account() {
   esac
 }
 
+account_has_password() {
+  local status
+  status="$(passwd -S "$1" 2>/dev/null | awk '{ print $2; exit }')"
+  [[ "$status" == "PS" ]]
+}
+
 extract_url_port() {
   local url="$1"
   local rest authority port=""
@@ -426,6 +435,10 @@ parse_args() {
       RESTRICT_URLS="true"
       ALLOW_URLS+=("$2")
       shift 2
+      ;;
+    --adopt-existing-user)
+      ADOPT_EXISTING_USER="true"
+      shift
       ;;
     --relogin)
       RELOGIN="true"
@@ -584,6 +597,11 @@ preflight() {
       die "Kiosk and management accounts must be distinct from the local homepage service account '${LOCAL_HOMEPAGE_USER}'."
   fi
   validate_regular_login_account "$KIOSK_USER" "Kiosk"
+  [[ -z "${SUDO_USER:-}" || "$KIOSK_USER" != "$SUDO_USER" ]] ||
+    die "--user cannot be the invoking sudo user ('${SUDO_USER}'); its password would be removed."
+  if [[ "$ADOPT_EXISTING_USER" != "true" ]] && account_has_password "$KIOSK_USER"; then
+    die "Account '${KIOSK_USER}' already exists and has a password. The kiosk setup would delete that password and remove the account from wheel. Choose a new --user name, or pass --adopt-existing-user if this account is dedicated to the kiosk."
+  fi
   validate_regular_login_account "$MGMT_USER" "Management"
 
   [[ "$IDLE_TIMEOUT_SEC" =~ ^[0-9]+$ ]] ||

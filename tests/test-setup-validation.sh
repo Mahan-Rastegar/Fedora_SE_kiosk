@@ -46,4 +46,13 @@ if (validate_regular_login_account root Kiosk) >/dev/null 2>&1; then
 fi
 pass 'root account rejected for kiosk use'
 
+passwd() { printf 'someone %s 2024-01-01 0 99999 7 -1\n' "$STUB_PASSWD_STATE"; }
+STUB_PASSWD_STATE=PS
+assert_valid 'account with a usable password is detected' account_has_password someone
+STUB_PASSWD_STATE=NP
+assert_invalid 'passwordless account is not flagged' account_has_password someone
+STUB_PASSWD_STATE=L
+assert_invalid 'locked account is not flagged' account_has_password someone
+unset -f passwd
+
 printf 'All setup validation tests passed.\n'
