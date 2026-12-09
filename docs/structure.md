@@ -179,8 +179,9 @@ every 10 seconds:
 and cannot modify `/etc/chromium/policies/managed/`, `/etc/sddm.conf.d/`, or system binaries.
 
 * **SELinux Integrity:** Files under `/home/kiosk` maintain standard SELinux contexts
-(`restorecon -Rv /home/kiosk`), and `kiosk` runs under a standard user context
-(`user_u` or `unconfined_u` rather than `xguest_u`) so Wayland sockets and D-Bus calls function reliably.
+(`restorecon -Rv /home/kiosk`), and `kiosk` is mapped to the confined `xguest_u` user
+(`semanage login -l`) with only `xguest_connect_network` enabled. Always test a full reboot
+in permissive mode before enforcing, because the Wayland session and D-Bus calls must still function.
 
 * **Administrative Access:** Administrators press `Ctrl+Alt+F3` to switch to TTY3,
 log in with an admin account, and perform updates, inspect logs (`journalctl -u sddm -b`),

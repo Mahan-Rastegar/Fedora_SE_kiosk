@@ -218,24 +218,31 @@ Pairing it with `--disable-dev-shm-usage`, `--disable-gpu-compositing`, and `--d
 ### Privacy & Inactivity Reset
 
 To guarantee that *no* user data ever survives between sessions even after a hard power cut
-where `ClearBrowsingDataOnExitList` wouldn't get a chance to run we pointed Chromium's profile
-to `/tmp/kiosk-chromium-profile` and wrapped the launch in a `while true` loop that runs `rm -rf` before every start.
+where `ClearBrowsingDataOnExitList` wouldn't get a chance to run, Chromium's profile lives in
+`/tmp/kiosk-chromium-profile` and the launch is wrapped in a `while true` loop that runs `rm -rf` before every start.
 
-Finally, to handle users who simply walk away without closing the browser, we added a lightweight background watcher
-that queries GNOME Mutter's native `IdleMonitor` over D-Bus every 10 seconds. Once a user has been active and then leaves
-the machine idle for 5 minutes (`300000` ms), the watcher sends a clean `SIGTERM` (`pkill -TERM`), triggering Chromium
-to close, wipe `/tmp`, and reopen fresh on the homepage—without endlessly restarting while the kiosk sits unused.
+To handle users who simply walk away without closing the browser, a lightweight background watcher
+queries GNOME Mutter's native `IdleMonitor` over D-Bus every 10 seconds. Once a user has been active and then leaves
+the machine idle for the configured timeout (default 5 minutes, `300000` ms), the watcher terminates the current
+Chromium process group. The watchdog loop wipes `/tmp` and reopens a fresh browser on the homepage, without
+endlessly restarting while the kiosk sits unused.
 
-I wrote this into `/home/kiosk/.local/bin/gnome-kiosk-script`:
+The installer writes this to `/usr/local/bin/gnome-kiosk-script` (root-owned) and symlinks it from
+`/home/kiosk/.local/bin/gnome-kiosk-script`, so the session user cannot modify it. The listing below is the
+essential logic; `scripts/setup.sh` generates the full version, with the timeout and ozone backend filled in.
 
 ```bash
-sudo mkdir -p /home/kiosk/.local/bin
-sudo tee /home/kiosk/.local/bin/gnome-kiosk-script > /dev/null << 'EOF'
 #!/bin/sh
-trap 'kill 0' EXIT
-
 IDLE_LIMIT_MS=300000
 PROFILE_DIR="/tmp/kiosk-chromium-profile"
+PIDFILE="${XDG_RUNTIME_DIR:-/tmp}/kiosk-chromium.pid"
+
+stop_browser() {
+  [ -n "$1" ] || return 0
+  kill -s TERM -- "-$1" 2>/dev/null || true
+  sleep 3
+  kill -s KILL -- "-$1" 2>/dev/null || true
+}
 
 # Watch for inactivity and reset Chromium once when a user walks away
 (
@@ -245,138 +252,71 @@ PROFILE_DIR="/tmp/kiosk-chromium-profile"
     idle_ms=$(gdbus call --session \
       --dest org.gnome.Mutter.IdleMonitor \
       --object-path /org/gnome/Mutter/IdleMonitor/Core \
-      --method org.gnome.Mutter.IdleMonitor.GetIdletime 2>/dev/null | tr -dc '0-9')
+      --method org.gnome.Mutter.IdleMonitor.GetIdletime 2>/dev/null \
+      | sed -n 's/.* \([0-9][0-9]*\).*/\1/p')
     [ -z "$idle_ms" ] && continue
 
     if [ "$idle_ms" -lt 15000 ]; then
       active=1
     elif [ "$active" -eq 1 ] && [ "$idle_ms" -ge "$IDLE_LIMIT_MS" ]; then
-      pkill -TERM -u "$USER" -f "$PROFILE_DIR" 2>/dev/null || true
+      stop_browser "$(cat "$PIDFILE" 2>/dev/null)"
       active=0
     fi
   done
 ) &
 
-# Main watchdog loop: wipe ephemeral profile before every launch
+# Main watchdog loop: wipe the ephemeral profile before every launch
 while true; do
   rm -rf "$PROFILE_DIR"
-  chromium-browser \
+  setsid chromium-browser \
     --ozone-platform=x11 \
     --user-data-dir="$PROFILE_DIR" \
     --no-first-run \
     --no-default-browser-check \
     --disable-dev-shm-usage \
     --disable-gpu-compositing \
-    --disable-pinch
+    --disable-pinch &
+  CHROMIUM_PID=$!
+  echo "$CHROMIUM_PID" >"$PIDFILE"
+  wait "$CHROMIUM_PID" || true
   sleep 1
 done
-EOF
-
-sudo chmod 755 /home/kiosk/.local/bin/gnome-kiosk-script
-sudo chown -R kiosk:kiosk /home/kiosk/.local
-sudo restorecon -Rv /home/kiosk/.local
 ```
 
 #### Background Inactivity Monitor
 
-```bash
-(
-  active=0
-  while true; do
-    sleep 10
-    idle_ms=$(gdbus call --session \
-      --dest org.gnome.Mutter.IdleMonitor \
-      --object-path /org/gnome/Mutter/IdleMonitor/Core \
-      --method org.gnome.Mutter.IdleMonitor.GetIdletime 2>/dev/null | tr -dc '0-9')
-    [ -z "$idle_ms" ] && continue
-
-    if [ "$idle_ms" -lt 15000 ]; then
-      active=1
-    elif [ "$active" -eq 1 ] && [ "$idle_ms" -ge "$IDLE_LIMIT_MS" ]; then
-      pkill -TERM -u "$USER" -f "$PROFILE_DIR" 2>/dev/null || true
-      active=0
-    fi
-  done
-) &
-```
-<ul>
-<li> Subshell in background <code>(( ... ) &)</code>: Runs the watcher asynchronously alongside the main browser loop.</li>
-
-<li> Activity state flag <code>(active=0)</code>: Tracks whether anyone has actually touched the kiosk since the last reset.
-Without this flag, an unused kiosk would endlessly kill and relaunch Chromium every 10 seconds once idle time passed 5 minutes.
-</li>
-
-<li> Polling <code>(sleep 10)</code>: Checks idle time every 10 seconds to keep CPU usage near zero.</li>
-
- <li>GNOME idle query <code>(gdbus call ... GetIdletime)</code>: Asks GNOME's Mutter compositor over the user's D-Bus session
-    how many milliseconds have elapsed since the last keyboard, mouse, or touch event. Errors are discarded
-    <code>(2>/dev/null)</code>, and <code>[ -z "$idle_ms" ] && continue</code> skips the cycle if D-Bus is temporarily unreachable.
-</li>
-
-<li> Activity and timeout logic:
-<ul>
-<li> If idle time is less than 15,000 ms (15 seconds giving a 5-second overlap over the 10-second
-    sleep interval so short interactions are not missed), <code>active</code> flips to <code>1</code>.
-</li>
-
-<li> If <code>active</code> is <code>1</code> and idle time is at least <code>IDLE_LIMIT_MS</code> (5 minutes),
-        <code>pkill -TERM -u "$USER" -f "$PROFILE_DIR"</code>
-    sends a graceful termination signal only to processes owned by the current user whose command line
-    contains <code>/tmp/kiosk-chromium-profile</code>. Appending <code>|| true</code> prevents an error if the browser already closed.
-    Setting <code>active=0</code> arms the monitor to wait for the next user.
-</li>
-</li>
-</ul>
-
-<li> Bug warning in the <code>gdbus</code> parser: <code>GetIdletime</code> returns a <code>GVariant</code> tuple formatted as <code>(uint64 5000,)</code>.
-Piping that string directly to <code>tr -dc '0-9'</code> also keeps the <code>64</code> from <code>uint64</code>, turning <code>5000 ms</code> into <code>645000 ms</code>.
-As written, <code>active=1</code> rarely triggers (only if input happens within 99 ms of the poll), and once triggered,
-Chromium gets killed after roughly 10 seconds instead of 5 minutes. Replace <code>tr -dc '0-9'</code> with
-<code>awk '{print $2}' | tr -dc '0-9' (or sed -n 's/.*uint64 \([0-9]*\).*/\1/p')</code> to extract only the timestamp.
-</li>
-</ul>
+* **Background subshell `( ... ) &`:** Runs the watcher asynchronously alongside the main browser loop.
+* **Activity flag `active`:** Tracks whether anyone has touched the kiosk since the last reset. Without it, an unused
+  kiosk would kill and relaunch Chromium every 10 seconds once idle time passed the limit.
+* **Polling `sleep 10`:** Keeps CPU usage near zero.
+* **Idle query `gdbus call ... GetIdletime`:** Asks Mutter over the user's D-Bus session how many milliseconds have
+  elapsed since the last keyboard, mouse, or touch event. Errors are discarded and the cycle is skipped if D-Bus is
+  temporarily unreachable.
+* **Parser:** `GetIdletime` returns a tuple formatted as `(uint64 5000,)`. Stripping non-digits with `tr -dc '0-9'` would
+  keep the `64` from `uint64` and turn `5000` into `645000`, so the value is extracted with `sed` instead.
+* **Activity and timeout logic:** Idle time under 15,000 ms (a 5-second overlap with the 10-second poll, so short
+  interactions are not missed) sets `active=1`. When `active` is `1` and idle time reaches `IDLE_LIMIT_MS`,
+  `stop_browser` sends `SIGTERM`, then `SIGKILL` after 3 seconds, to the browser's process group only.
+* **Why a pidfile and a process group:** Chromium is started with `setsid`, so its PID is also its process group ID.
+  The watchdog records that PID, and the watcher signals only that group. Matching on the command line with
+  `pkill -f` would also hit the wrapper's own processes and could restart the browser twice.
 
 #### Main Watchdog Loop and Chromium Flags
 
-```bash
-while true; do
-  rm -rf "$PROFILE_DIR"
-  chromium-browser \
-    --ozone-platform=x11 \
-    --user-data-dir="$PROFILE_DIR" \
-    --no-first-run \
-    --no-default-browser-check \
-    --disable-dev-shm-usage \
-    --disable-gpu-compositing \
-    --disable-pinch
-  sleep 1
-done
-```
-<ul>
-<li><code>while true</code> + <code>sleep 1</code>: Runs Chromium in the foreground. Whenever it crashes,
-    is closed manually, or is terminated by the idle monitor, the script waits 1 second
-    (preventing a tight CPU-pegging crash loop) and starts it again.
-</li>
-<li><code>rm -rf "$PROFILE_DIR"</code>: Deletes the previous session's profile before every launch.
-    This wipes cookies, history, form inputs, and logged-in accounts for the next user, and removes
-    stale crash lockfiles so Chromium never shows a "Restore pages?" prompt.
-</li>
-<li>Chromium launch flags:
-  <ul>
-    <li><code>--ozone-platform=x11</code>: Forces the X11 graphics backend (via XWayland on Wayland sessions)
-        instead of native Wayland, avoiding certain kiosk window-placement or input bugs.</li>
-    <li><code>--user-data-dir="$PROFILE_DIR"</code>: Stores all session data in the temporary folder and gives 
-        <code>pkill -f</code> a unique command-line string to match.</li>
-    <li><code>--no-first-run</code>: Skips the first-launch welcome wizard every time the fresh profile is created.
-    <li><code>--no-default-browser-check</code>: Suppresses the "Make Chromium your default browser?" banner.</li>
-    <li><code>--disable-dev-shm-usage</code>: Moves shared memory files from <code>/dev/shm</code> to <code>/tmp</code>,
-        preventing tab crashes on systems where <code>/dev/shm</code> is small.</li>
-    <li><code>--disable-gpu-compositing</code>: Disables hardware-accelerated compositing in favor of software rendering
-        to avoid GPU driver freezes or flickering on low-end kiosk hardware.</li>
-    <li><code>--disable-pinch</code>: Disables touchscreen pinch-to-zoom gestures so users cannot accidentally scale the interface out of shape.</li>
-</ul>
-</li>
-</ul> 
+* **`while true` + `sleep 1`:** Whenever Chromium crashes, is closed, or is terminated by the idle monitor, the script
+  waits 1 second (preventing a tight crash loop) and starts it again.
+* **`rm -rf "$PROFILE_DIR"`:** Deletes the previous session's profile before every launch, wiping cookies, history,
+  form inputs, and logged-in accounts, and removing stale lockfiles so Chromium never shows "Restore pages?".
+* **`setsid` and `&`:** Gives the browser its own process group so it can be stopped without touching the session.
+* **Chromium flags:**
+    * `--ozone-platform=x11`: Forces the X11 backend (XWayland), avoiding the Wayland protocol crash on `Esc`.
+    * `--user-data-dir="$PROFILE_DIR"`: Stores all session data in the temporary folder.
+    * `--no-first-run`: Skips the welcome wizard on every fresh profile.
+    * `--no-default-browser-check`: Suppresses the "Make Chromium your default browser?" banner.
+    * `--disable-dev-shm-usage`: Moves shared memory files from `/dev/shm` to `/tmp`, preventing tab crashes where `/dev/shm` is small.
+    * `--disable-gpu-compositing`: Uses software compositing to avoid GPU driver freezes on low-end kiosk hardware.
+    * `--disable-pinch`: Disables pinch-to-zoom so users cannot scale the interface out of shape.
+
 Although the initial version looked like this ; so you could tell I spent a fare amount of time on it
 
 ```bash
@@ -409,7 +349,7 @@ sudo mkdir -p /etc/systemd/user/org.gnome.Kiosk@wayland.service.d
 sudo tee /etc/systemd/user/org.gnome.Kiosk@wayland.service.d/vt-switch.conf << 'EOF'
 [Service]
 ExecStart=
-ExecStart=/usr/bin/gnome-kiosk --wayland --display-server --enable-vt-switch
+ExecStart=/usr/bin/gnome-kiosk --enable-vt-switch
 EOF
 ```
 
