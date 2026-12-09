@@ -1168,6 +1168,7 @@ while true; do
     --no-first-run \\
     --no-default-browser-check \\
     --disable-dev-shm-usage \\
+    --disable-gpu-compositing \\
     --disable-pinch &
   CHROMIUM_PID=\$!
   echo "\$CHROMIUM_PID" >"\$PIDFILE"
