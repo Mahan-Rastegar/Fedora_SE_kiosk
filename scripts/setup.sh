@@ -1314,6 +1314,19 @@ configure_local_homepage_selinux_port() {
   fi
 }
 
+configure_vt_switch() {
+  local dropin_dir="/etc/systemd/user/org.gnome.Kiosk@wayland.service.d"
+
+  log_info "Enabling virtual terminal switching for administrator access..."
+  # ExecStart must be cleared before it can be redefined in a drop-in.
+  write_file_atomic "${dropin_dir}/vt-switch.conf" 0644 root:root <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/bin/gnome-kiosk --enable-vt-switch
+EOF
+  log_ok "gnome-kiosk drop-in written (Ctrl+Alt+F3 reaches TTY3)."
+}
+
 configure_selinux() {
   if [[ "$CONFIGURE_SELINUX" != "true" ]]; then
     log_warn "SELinux configuration skipped (--skip-selinux)."
@@ -1725,6 +1738,7 @@ verify_setup() {
   check "SDDM autologin configured" grep -q "^Session=gnome-kiosk-script-wayland$" /etc/sddm.conf.d/99-autologin.conf
   check "SDDM Relogin=${RELOGIN} configured" grep -q "^Relogin=${RELOGIN}$" /etc/sddm.conf.d/99-autologin.conf
   check "sddm.service enabled" systemctl is-enabled sddm.service
+  check "gnome-kiosk VT switching drop-in present" grep -q -- "--enable-vt-switch" /etc/systemd/user/org.gnome.Kiosk@wayland.service.d/vt-switch.conf
 
   if [[ "$CONFIGURE_SELINUX" == "true" && "$SELINUX_NEEDS_REBOOT" != "true" ]]; then
     check "SELinux mode is ${SELINUX_MODE}" _check_selinux_mode
@@ -1779,6 +1793,7 @@ main() {
   configure_chromium_policy
   deploy_kiosk_wrapper
   configure_sddm
+  configure_vt_switch
   configure_selinux
   configure_local_homepage
   configure_ssh_lockdown

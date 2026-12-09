@@ -1246,6 +1246,19 @@ ensure_local_homepage_selinux_port() {
   log_ok "SELinux TCP port ${LOCAL_HOMEPAGE_PORT} labeled http_port_t."
 }
 
+repair_vt_switch() {
+  local dropin_dir="/etc/systemd/user/org.gnome.Kiosk@wayland.service.d"
+
+  log_info "Enabling virtual terminal switching for administrator access..."
+  # ExecStart must be cleared before it can be redefined in a drop-in.
+  write_file_atomic "${dropin_dir}/vt-switch.conf" 0644 root:root <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/bin/gnome-kiosk --enable-vt-switch
+EOF
+  log_ok "gnome-kiosk drop-in written (Ctrl+Alt+F3 reaches TTY3)."
+}
+
 repair_selinux() {
   if [[ "$CONFIGURE_SELINUX" != "true" ]]; then
     log_warn "Skipping SELinux repair (--skip-selinux)."
@@ -1491,6 +1504,7 @@ main() {
   repair_chromium_policy
   repair_wrapper_and_home_init
   repair_sddm
+  repair_vt_switch
   repair_selinux
   repair_local_homepage
   repair_ssh_and_mgmt
