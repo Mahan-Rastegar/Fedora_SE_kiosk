@@ -292,6 +292,14 @@ validate_ipv6_address() {
   fi
 }
 
+validate_ssh_public_key() {
+  local key="$1"
+  # Exactly one line: embedded newlines would be written to authorized_keys
+  # as additional entries, and other control characters have no place in a key.
+  [[ "$key" != *[[:cntrl:]]* ]] || return 1
+  [[ "$key" =~ ^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)[[:space:]]+[A-Za-z0-9+/=]+([[:space:]]+[^[:cntrl:]]*)?$ ]]
+}
+
 validate_cidr() {
   local cidr="$1" addr prefix="" prefix_value
 
@@ -655,10 +663,12 @@ preflight() {
 
   if [[ -n "$MGMT_PUBKEY" ]]; then
     if [[ -f "$MGMT_PUBKEY" ]]; then
-      MGMT_PUBKEY="$(tr -d '\r\n' <"$MGMT_PUBKEY")"
+      # Strip CR from CRLF files but keep internal newlines, so a file with
+      # several keys is rejected instead of being merged into one corrupt line.
+      MGMT_PUBKEY="$(tr -d '\r' <"$MGMT_PUBKEY")"
     fi
-    [[ "$MGMT_PUBKEY" =~ ^(ssh-(ed25519|rsa|dss)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com)[[:space:]]+[A-Za-z0-9+/=]+ ]] ||
-      die "Invalid SSH public key supplied to --mgmt-pubkey."
+    validate_ssh_public_key "$MGMT_PUBKEY" ||
+      die "SSH public key must be a single valid public key line (--mgmt-pubkey)."
   fi
 
   if [[ -f /etc/os-release ]]; then
@@ -1612,7 +1622,7 @@ _check_wrapper_perms() {
 }
 
 _check_wrapper_label() {
-  ls -Z "$WRAPPER_BIN" 2>/dev/null | grep -q ':bin_t:'
+  [[ "$(stat -c %C "$WRAPPER_BIN" 2>/dev/null)" == *:bin_t:* ]]
 }
 
 _check_ssh_deny() {

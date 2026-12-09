@@ -55,4 +55,11 @@ STUB_PASSWD_STATE=L
 assert_invalid 'locked account is not flagged' account_has_password someone
 unset -f passwd
 
+assert_valid 'ed25519 public key with comment' validate_ssh_public_key 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl admin@example'
+assert_valid 'ed25519 public key without comment' validate_ssh_public_key 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
+assert_invalid 'two keys on separate lines' validate_ssh_public_key $'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl a\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl b'
+assert_invalid 'authorized_keys option prefix' validate_ssh_public_key 'command="id" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
+assert_invalid 'unknown key type' validate_ssh_public_key 'ssh-foo AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
+assert_invalid 'empty public key' validate_ssh_public_key ''
+
 printf 'All setup validation tests passed.\n'
