@@ -925,8 +925,8 @@ EOF
   if [[ "$DRY_RUN" != "true" ]]; then
     systemctl is-active --quiet kiosk-local-homepage.service ||
       die "kiosk-local-homepage.service did not become active; inspect journalctl -u kiosk-local-homepage.service."
-    local health_ok=false attempt
-    for attempt in {1..10}; do
+    local health_ok=false
+    for _ in {1..10}; do
       if python3 - "$LOCAL_HOMEPAGE_PORT" <<'PYHEALTH' >/dev/null 2>&1
 import sys
 import urllib.request
