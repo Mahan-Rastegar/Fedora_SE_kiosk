@@ -1102,39 +1102,45 @@ deploy_kiosk_wrapper() {
 
   write_file_atomic "$WRAPPER_BIN" 0755 root:root <<EOF
 #!/bin/sh
-# Ephemeral Chromium watchdog and GNOME Mutter D-Bus idle-reset wrapper.
-# Resets browser session after ${IDLE_TIMEOUT_SEC}s of inactivity.
+# Ephemeral Chromium watchdog and idle-reset wrapper.
+# The browser profile is wiped on every restart, and the browser is restarted
+# after ${IDLE_TIMEOUT_SEC} seconds without input.
 
+IDLE_LIMIT_MS=${idle_ms}
+PROFILE_DIR="/tmp/kiosk-chromium-profile"
+PIDFILE="\${XDG_RUNTIME_DIR:-/tmp}/kiosk-chromium.pid"
 IDLE_MONITOR_PID=""
 CHROMIUM_PID=""
 
+stop_browser() {
+  # Signal only the process group recorded for the current browser.
+  [ -n "\$1" ] || return 0
+  kill -s TERM -- "-\$1" 2>/dev/null || true
+  sleep 3
+  kill -s KILL -- "-\$1" 2>/dev/null || true
+}
+
 cleanup() {
-  if [ -n "\$CHROMIUM_PID" ]; then
-    kill -TERM -- "-\$CHROMIUM_PID" 2>/dev/null || true
-    sleep 1
-    kill -KILL -- "-\$CHROMIUM_PID" 2>/dev/null || true
-  fi
   if [ -n "\$IDLE_MONITOR_PID" ]; then
-    pkill -TERM -P "\$IDLE_MONITOR_PID" 2>/dev/null || true
     kill "\$IDLE_MONITOR_PID" 2>/dev/null || true
     wait "\$IDLE_MONITOR_PID" 2>/dev/null || true
   fi
+  if [ -n "\$CHROMIUM_PID" ]; then
+    kill -s TERM -- "-\$CHROMIUM_PID" 2>/dev/null || true
+    sleep 1
+    kill -s KILL -- "-\$CHROMIUM_PID" 2>/dev/null || true
+  fi
+  rm -f "\$PIDFILE"
 }
 
 trap cleanup EXIT
 trap 'exit 0' HUP INT TERM
 
-IDLE_LIMIT_MS=${idle_ms}
-KIOSK_UID="\$(id -u)"
-PROFILE_BASE="\$HOME/.cache"
-mkdir -p "\$PROFILE_BASE"
-PROFILE_DIR="\${PROFILE_BASE}/kiosk-chromium-profile"
-
-# Poll Mutter IdleMonitor every 10s; reset once after user activity stops.
+# Poll the Mutter IdleMonitor; restart the browser once after activity stops.
 (
   active=0
   while true; do
-    sleep 10
+    sleep "\${IDLE_POLL_SEC:-10}"
     idle_ms=\$(gdbus call --session \\
       --dest org.gnome.Mutter.IdleMonitor \\
       --object-path /org/gnome/Mutter/IdleMonitor/Core \\
@@ -1145,17 +1151,15 @@ PROFILE_DIR="\${PROFILE_BASE}/kiosk-chromium-profile"
     if [ "\$idle_ms" -lt 15000 ]; then
       active=1
     elif [ "\$active" -eq 1 ] && [ "\$idle_ms" -ge "\$IDLE_LIMIT_MS" ]; then
-      pkill -TERM -u "\$KIOSK_UID" -f "\$PROFILE_DIR" 2>/dev/null || true
-      sleep 3
-      pkill -KILL -u "\$KIOSK_UID" -f "\$PROFILE_DIR" 2>/dev/null || true
+      # The watchdog below starts a fresh browser as soon as this one exits,
+      # so the PID is read once and only that process group is signalled.
+      stop_browser "\$(cat "\$PIDFILE" 2>/dev/null)"
       active=0
     fi
   done
 ) &
 IDLE_MONITOR_PID=\$!
 
-# Main watchdog loop: isolate Chromium in its own process group so cleanup
-# never signals unrelated processes in the kiosk session.
 while true; do
   rm -rf "\$PROFILE_DIR"
   setsid chromium-browser \\
@@ -1166,6 +1170,7 @@ while true; do
     --disable-dev-shm-usage \\
     --disable-pinch &
   CHROMIUM_PID=\$!
+  echo "\$CHROMIUM_PID" >"\$PIDFILE"
   wait "\$CHROMIUM_PID" || true
   CHROMIUM_PID=""
   sleep 1
@@ -1188,10 +1193,24 @@ KIOSK_GROUP="\$(id -gn "\$KIOSK_USER")"
 KIOSK_HOME="${KIOSK_HOME}"
 WRAPPER_BIN="${WRAPPER_BIN}"
 
-[[ -d "\$KIOSK_HOME" ]] || exit 1
+[[ -d "\$KIOSK_HOME" && ! -L "\$KIOSK_HOME" ]] || exit 1
 
+# The kiosk user can write to its own home on a persistent disk, so remove
+# anything that is not a plain directory before root touches these paths.
+# Otherwise a planted symlink would redirect the ownership change below.
+for rel in .local .local/bin .local/share .local/state .config .cache; do
+  path="\${KIOSK_HOME}/\${rel}"
+  if [[ -L "\$path" || ( -e "\$path" && ! -d "\$path" ) ]]; then
+    rm -rf --one-file-system -- "\$path"
+  fi
+done
+
+# Root-owned so the session cannot replace the symlink below.
 install -d -m 0755 -o root -g root "\${KIOSK_HOME}/.local" "\${KIOSK_HOME}/.local/bin"
-install -d -m 0700 -o "\$KIOSK_USER" -g "\$KIOSK_GROUP" \\
+
+# The remaining directories are created as the kiosk user, so no
+# root-privileged operation ever follows a path the user controls.
+runuser -u "\$KIOSK_USER" -- install -d -m 0700 \\
   "\${KIOSK_HOME}/.local/share" \\
   "\${KIOSK_HOME}/.local/state" \\
   "\${KIOSK_HOME}/.config" \\
